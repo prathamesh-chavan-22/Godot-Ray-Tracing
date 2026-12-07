@@ -26,7 +26,7 @@ Requirements
 
 How to Install and Use
 
-1. Copy the addons/hardware_raytracing folder into your project's res://addons/ directory.
+1. Copy the addons/True_Ray_Tracing folder into your project's res://addons/ directory.
 2. Go to Project -> Project Settings -> Plugins and enable Hardware Ray Tracing Compositor.
 3. In your 3D scene, select your WorldEnvironment node.
 4. In the Inspector, navigate to Compositor -> Compositor Effects.
@@ -37,4 +37,4 @@ How to Install and Use
 
 License
 
-Distributed under the MIT License. See LICENSE for more information.
+Distributed under the MIT License.txt See LICENSE for more information.
