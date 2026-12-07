@@ -22,7 +22,7 @@ As a foundational base, this project utilizes and builds upon the Godot 4 comput
 
 ## How to Install and Use
 1. Install via the **Godot Asset Library**, or copy the `addons/True_Ray_Tracing` folder into your project's `res://addons/` directory.
-2. Go to **Project -> Project Settings -> Plugins** and enable **Hardware Ray Tracing Compositor** (verify the exact plugin name in `plugin.cfg`).
+2. Go to **Project -> Project Settings -> Plugins** and enable **Ray Tracing** (verify the exact plugin name in `plugin.cfg`).
 3. In your 3D scene, select your `WorldEnvironment` node.
 4. In the Inspector, navigate to **Compositor -> Compositor Effects**.
 5. Add a new element and choose `RayTracingCompositorEffect`.
