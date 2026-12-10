@@ -39,7 +39,7 @@ const SCRIPT_SCHEMA_VERSION := 4
 @export var denoiser_enabled: bool = true
 @export_range(0.0, 1.0) var denoiser_strength: float = 0.9
 
-@export_group("Fallback Light (se non c'è DirectionalLight3D in scena)")
+@export_group("Fallback Light (used when the scene has no DirectionalLight3D)")
 @export var fallback_light_direction: Vector3 = Vector3(0.4, -0.8, -0.4)
 @export var fallback_light_color: Color = Color.WHITE
 @export var fallback_light_energy: float = 1.2
@@ -63,7 +63,7 @@ struct HitPayload {
 };
 
 struct LightData {
-	vec4 pos_type;     // xyz = position (omni/spot) o direction (dir), w = type (0=dir, 1=omni, 2=spot)
+	vec4 pos_type;     // xyz = position (omni/spot) or direction (dir), w = type (0=dir, 1=omni, 2=spot)
 	vec4 dir_range;    // xyz = forward dir (spot), w = range
 	vec4 color_energy; // rgb = color, w = energy
 	vec4 params;       // x = attenuation, y = spot_cos, z = spot_atten, w = 0
@@ -80,7 +80,7 @@ layout(set = 0, binding = 2, std140) uniform SceneParams {
 	vec4 sky_top_bounces;     // xyz = sky top, w = max_bounces
 	vec4 sky_horizon_ambient; // xyz = sky horizon, w = ambient_strength
 	vec4 sky_ground_gi;       // xyz = sky ground, w = gi_intensity
-	vec4 env_params;          // x = light_count, y = debug_mode, z = shadow_refl_damp, w = 0
+	vec4 env_params;          // x = light_count, y = debug_mode, z = shadow_refl_damp, w = frame index (noise seed)
 	vec4 accum_params;        // x = sample_count, y = max_samples, z = soft_shadow_radius, w = packed flags
 } params;
 
@@ -354,7 +354,8 @@ void main() {
 			uint(pixel.x) * 1973u
 			+ uint(pixel.y) * 9277u
 			+ uint(max(sample_count, 1) * 8 + s) * 26699u
-			+ 911u
+			+ uint(params.env_params.w) * 7919u  // changes every frame: without it the noise pattern
+			+ 911u                                 // froze while accumulation kept restarting (camera moving)
 		);
 
 		vec2 jitter = use_accum ? vec2(rand01(rng) - 0.5, rand01(rng) - 0.5) : vec2(0.0);
@@ -446,7 +447,7 @@ void main() {
 				r0 = r0 * r0;
 				float fresnel = r0 + (1.0 - r0) * pow(1.0 - cos_theta, 5.0);
 
-				// Specular diretto delle luci + leggera tinta superficiale sul vetro
+				// Direct specular from the lights + a light surface tint on the glass
 				if (front_face) {
 					vec3 g_F;
 					float g_lit;
@@ -650,7 +651,7 @@ struct HitPayload {
 struct InstanceData {
 	vec4 albedo;          // rgb, alpha
 	vec4 material_params; // x = roughness, y = metallic, z = emission_energy, w = tex_index (-1 = nessuna)
-	vec4 emission;        // rgb, w = ior (0 = opaco, >1 = vetro, <0 = alpha cutout)
+	vec4 emission;        // rgb, w = ior (0 = opaque, >1 = glass, <0 = alpha cutout)
 	uvec4 geometry_info;  // x = first_index, y = first_vertex
 	vec4 uv_transform;    // xy = uv1_scale, zw = uv1_offset
 };
@@ -833,6 +834,8 @@ var _texture_layers: Array[PackedByteArray] = []
 var _tex_id_to_layer: Dictionary = {}
 
 var _view_states: Dictionary = {}
+## Counts rendered frames; fed to the shader as a noise seed (wraps, stays exact as a float).
+var _frame_index: int = 0
 var _prev_inst_bytes := PackedByteArray()
 var _prev_light_bytes := PackedByteArray()
 
@@ -987,7 +990,7 @@ func _initialize_rt() -> void:
 	_prev_light_bytes = PackedByteArray()
 
 	if not rd.has_feature(RenderingDevice.SUPPORTS_RAYTRACING_PIPELINE):
-		push_warning("RayTracingCompositorEffect: SUPPORTS_RAYTRACING_PIPELINE non supportato su questo dispositivo.")
+		push_warning("RayTracingCompositorEffect: this device does not support ray tracing pipelines (SUPPORTS_RAYTRACING_PIPELINE).")
 		rt_supported = false
 		return
 
@@ -1004,7 +1007,7 @@ func _initialize_rt() -> void:
 	var err_miss := spirv.get_stage_compile_error(RenderingDevice.SHADER_STAGE_MISS)
 	var err_chit := spirv.get_stage_compile_error(RenderingDevice.SHADER_STAGE_CLOSEST_HIT)
 	if not err_rgen.is_empty() or not err_miss.is_empty() or not err_chit.is_empty():
-		push_error("Errore compilazione RT shader:\nRAYGEN: %s\nMISS: %s\nCHIT: %s" % [err_rgen, err_miss, err_chit])
+		push_error("RayTracingCompositorEffect: ray tracing shader failed to compile:\nRAYGEN: %s\nMISS: %s\nCHIT: %s" % [err_rgen, err_miss, err_chit])
 		rt_supported = false
 		return
 
@@ -1028,9 +1031,15 @@ func _initialize_rt() -> void:
 
 	sbt = rd.hit_sbt_create(raytracing_pipeline, 1024)
 	sbt_range = rd.hit_sbt_range_alloc(sbt, 1)
-	assert(sbt_range != 0)
+	if sbt_range == 0:
+		push_error("RayTracingCompositorEffect: could not allocate the shader binding table range.")
+		rt_supported = false
+		return
 	var sbt_err := rd.hit_sbt_range_update(sbt, sbt_range, 0, PackedInt32Array([0]))
-	assert(sbt_err == OK)
+	if sbt_err != OK:
+		push_error("RayTracingCompositorEffect: could not fill the shader binding table (error %d)." % sbt_err)
+		rt_supported = false
+		return
 
 	var d_src := RDShaderSource.new()
 	d_src.language = RenderingDevice.SHADER_LANGUAGE_GLSL
@@ -1038,7 +1047,7 @@ func _initialize_rt() -> void:
 	var d_spirv := rd.shader_compile_spirv_from_source(d_src)
 	var d_err := d_spirv.get_stage_compile_error(RenderingDevice.SHADER_STAGE_COMPUTE)
 	if not d_err.is_empty():
-		push_error("Errore compilazione Denoise Compute shader:\n%s" % d_err)
+		push_error("RayTracingCompositorEffect: denoise compute shader failed to compile:\n%s" % d_err)
 		rt_supported = false
 		return
 	denoise_shader = rd.shader_create_from_spirv(d_spirv)
@@ -1124,7 +1133,7 @@ func _reset_all_accumulations() -> void:
 
 
 # ==============================================================================
-# MAIN THREAD: scansione automatica di qualsiasi scena (Editor + Runtime)
+# MAIN THREAD: automatic scan of any scene (editor + runtime)
 # ==============================================================================
 func _get_active_scene_root() -> Node:
 	if Engine.is_editor_hint():
@@ -1517,7 +1526,13 @@ func _build_blas_for_surface(surf: Dictionary) -> void:
 
 	var new_blas := rd.blas_create([geom], RenderingDevice.ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT)
 	var err := rd.blas_build(new_blas)
-	assert(err == OK)
+	if err != OK:
+		# Skip this surface (it won't be ray traced) instead of using a broken BLAS.
+		push_error("RayTracingCompositorEffect: BLAS build failed (error %d); skipping a surface." % err)
+		for r: RID in [new_blas, vb, ib]:
+			if r.is_valid():
+				rd.free_rid(r)
+		return
 
 	var vtx_attr_floats := PackedFloat32Array()
 	vtx_attr_floats.resize(verts.size() * 8)
@@ -1896,10 +1911,11 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 			active_top.r, active_top.g, active_top.b, float(max_reflection_bounces),
 			active_horizon.r, active_horizon.g, active_horizon.b, ambient_strength,
 			active_ground.r, active_ground.g, active_ground.b, gi_intensity,
-			float(active_lights.size()), float(debug_mode), shadow_reflection_dampening, 0.0,
+			float(active_lights.size()), float(debug_mode), shadow_reflection_dampening, float(_frame_index),
 			sample_count_param, float(max_accumulated_samples), soft_shadow_radius, float(quality_flags)
 		]).to_byte_array()
 		rd.buffer_update(params_ubo, 0, ubo_data.size(), ubo_data)
+		_frame_index = (_frame_index + 1) % 65536
 
 		var ray_list := rd.raytracing_list_begin()
 		rd.raytracing_list_bind_raytracing_pipeline(ray_list, raytracing_pipeline)
