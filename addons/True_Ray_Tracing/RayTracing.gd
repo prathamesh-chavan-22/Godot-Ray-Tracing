@@ -18,9 +18,44 @@ enum DebugMode {
 }
 
 const TEX_ARRAY_SIZE := 512
-const SCRIPT_SCHEMA_VERSION := 6
+const SCRIPT_SCHEMA_VERSION := 7
+
+enum QualityPreset {
+	CUSTOM = 0,  ## leave every setting as it is
+	LOW = 1,     ## hybrid: 1 light sample, interleaved tracing, no GI
+	MEDIUM = 2,  ## hybrid: 1 light sample, interleaved tracing, GI
+	HIGH = 3,    ## hybrid: 2 light samples, every pixel every frame, GI
+}
+
+## True if this device can run the effect (hardware ray tracing pipelines on the
+## Forward+/Vulkan renderer). In hybrid mode, check this before turning a light's
+## `shadow_enabled` off: without ray tracing the effect does nothing, and that light
+## would have no shadows at all.
+static func hardware_supported() -> bool:
+	var device := RenderingServer.get_rendering_device()
+	return device != null and device.has_feature(RenderingDevice.SUPPORTS_RAYTRACING_PIPELINE)
 
 @export_group("Ray Tracing")
+## Sets the hybrid-mode settings below in one go (CUSTOM: leave them as they are).
+@export var quality_preset: QualityPreset = QualityPreset.CUSTOM:
+	set(v):
+		quality_preset = v
+		match v:
+			QualityPreset.LOW:
+				hybrid_light_samples = 1
+				hybrid_interleave = true
+				hybrid_gi_strength = 0.0
+				hybrid_filter_strength = 1.0
+			QualityPreset.MEDIUM:
+				hybrid_light_samples = 1
+				hybrid_interleave = true
+				hybrid_gi_strength = 1.0
+				hybrid_filter_strength = 1.0
+			QualityPreset.HIGH:
+				hybrid_light_samples = 2
+				hybrid_interleave = false
+				hybrid_gi_strength = 1.0
+				hybrid_filter_strength = 1.0
 @export var render_in_editor: bool = true
 @export var debug_mode: DebugMode = DebugMode.FULL_RAYTRACED
 @export_range(0, 12) var max_reflection_bounces: int = 6
@@ -1371,6 +1406,7 @@ var _scan_env: Dictionary = {}
 var _scan_job: Dictionary = {}
 var _pack_job: Dictionary = {}
 var _latest_bubble := Vector4.ZERO
+var _hybrid_warned := false
 # What the TLAS was last built from (render thread): skip the rebuild when it's unchanged.
 var _tlas_source: Array = []
 var _tlas_generation := 0
@@ -1426,7 +1462,7 @@ func _notification(what: int) -> void:
 					other_rids_to_free.append(r)
 		_blas_cache.clear()
 
-		for rid in [instances_ssbo, mega_vertices_ssbo, mega_indices_ssbo, lights_ssbo, albedo_tex_array, tex_sampler, params_ubo, sbt, denoise_pipeline, denoise_shader, raytracing_pipeline, shader]:
+		for rid in [instances_ssbo, mega_vertices_ssbo, mega_indices_ssbo, lights_ssbo, light_grid_ssbo, albedo_tex_array, hybrid_dummy_tex, tex_sampler, point_sampler, params_ubo, sbt, denoise_pipeline, denoise_shader, hybrid_filter_pipeline, hybrid_filter_shader, copy_pipeline, copy_shader, raytracing_pipeline, shader]:
 			if rid.is_valid():
 				other_rids_to_free.append(rid)
 
@@ -2473,7 +2509,14 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 
 		var proj: Projection = render_scene_data.get_view_projection(view)
 		var hybrid_rids := _hybrid_buffers(render_scene_buffers, view)
-		var hybrid_on: bool = hybrid_mode and hybrid_rids[0] != hybrid_dummy_tex
+		if hybrid_mode and (hybrid_rids[0] == hybrid_dummy_tex or hybrid_rids[1] == hybrid_dummy_tex):
+			# Without Godot's depth and normal buffers hybrid mode can't work; leave the
+			# frame alone rather than replacing it with the full ray traced image.
+			if not _hybrid_warned:
+				_hybrid_warned = true
+				push_warning("RayTracingCompositorEffect: hybrid mode needs the Forward+ renderer's depth and normal buffers; skipping.")
+			continue
+		var hybrid_on: bool = hybrid_mode
 		var raster_fallback: bool = rt_radius > 0.0 and hybrid_rids[0] != hybrid_dummy_tex
 		var state := _get_or_create_view_state(color_image, size, hybrid_rids)
 		var uniform_set: RID = state.get("set", RID())
