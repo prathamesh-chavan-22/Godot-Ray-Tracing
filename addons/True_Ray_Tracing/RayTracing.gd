@@ -75,6 +75,12 @@ const SCRIPT_SCHEMA_VERSION := 6
 ## in between, the last scan is reused. Moving objects belong in the `rt_dynamic` group.
 @export_range(1.0, 200.0, 1.0, "suffix:m") var bubble_rescan_distance: float = 20.0
 @export_range(0.1, 10.0, 0.1, "suffix:s") var bubble_rescan_seconds: float = 1.0
+## A rescan runs in slices of at most this much main-thread time per frame (so walking
+## through a big world doesn't hitch); the previous scan stays in use until it's done.
+@export_range(0.1, 20.0, 0.1, "suffix:ms") var bubble_scan_budget_ms: float = 1.5
+## Over this last stretch of the radius, ray traced results fade into Godot's own
+## (hybrid: its unshadowed lighting; full mode: its raster image), so there's no seam.
+@export_range(0.0, 200.0, 1.0, "suffix:m") var bubble_fade: float = 20.0
 
 @export_group("Path Tracing, GI & Denoiser")
 @export var temporal_accumulation: bool = true
@@ -141,6 +147,8 @@ layout(set = 0, binding = 2, std140) uniform SceneParams {
 	vec4 prev_cam;            // xyz = last frame's camera position, w = 1 if the history is usable
 	mat4 view_proj;           // this frame's world -> clip (hybrid GI: find bounce hits on screen)
 	vec4 gi_params;           // x = hybrid GI strength (0 = off), y = GI ray length
+	vec4 bubble;              // RT bubble: xyz = centre, w = radius (0 = off)
+	vec4 bubble2;             // x = width of the fade at its edge
 } params;
 
 // Hybrid mode: Godot's own buffers for this view (1x1 placeholders when off).
@@ -169,6 +177,16 @@ vec4 hybrid_world_position(ivec2 pixel, ivec2 img_size) {
 		view_z
 	);
 	return vec4((params.cam_to_world * vec4(view_pos, 1.0)).xyz, 1.0);
+}
+
+// RT bubble: 0 inside, rising to 1 over the last bubble2.x metres of its radius
+// (and beyond), where ray traced results fade into Godot's own.
+float bubble_fade(vec3 p) {
+	if (params.bubble.w <= 0.0) {
+		return 0.0;
+	}
+	float r = params.bubble.w;
+	return smoothstep(r - max(params.bubble2.x, 0.001), r, distance(p, params.bubble.xyz));
 }
 
 // World normal from Godot's normal-roughness buffer (view space, packed 0..1).
@@ -629,7 +647,13 @@ void main() {
 		ivec2 tile = pixel >> 3;
 		bool skip_trace = hist_ok && params.light_grid2.z > 0.5
 				&& ((tile.x & 1) | ((tile.y & 1) << 1)) != (int(params.env_params.w) & 3);
-		if (use_accum && sample_count > max_samples) {
+		float fade = bubble_fade(wp.xyz);
+		if (fade >= 0.999) {
+			ratio = vec3(1.0);  // beyond the bubble: Godot's own lighting
+			if (use_accum) {
+				imageStore(accum_image, pixel, vec4(ratio, cam_dist));
+			}
+		} else if (use_accum && sample_count > max_samples) {
 			ratio = imageLoad(accum_image, pixel).rgb;  // converged
 		} else if (skip_trace) {
 			ratio = hist;
@@ -647,6 +671,7 @@ void main() {
 						use_accum ? params.accum_params.z : 0.0, (int(params.accum_params.w + 0.5) >> 7) & 15, img_size, rng);
 			}
 			ratio /= float(h_spf);
+			ratio = mix(ratio, vec3(1.0), fade);
 			if (use_accum) {
 				if (sample_count > 1) {
 					ratio = mix(imageLoad(accum_image, pixel).rgb, ratio, 1.0 / float(sample_count));
@@ -992,6 +1017,14 @@ void main() {
 	}
 
 	imageStore(gbuffer_image, pixel, primary_gbuf);
+	if (raster_fallback) {
+		// Near the bubble's edge, fade into Godot's own pixel (no visible seam).
+		vec4 seen = hybrid_world_position(pixel, img_size);
+		float t = seen.w > 0.0 ? bubble_fade(seen.xyz) : 0.0;
+		if (t > 0.0) {
+			result = mix(result, imageLoad(color_image, pixel).rgb, t);
+		}
+	}
 	imageStore(color_image, pixel, vec4(result, 1.0));
 }
 """
@@ -1335,6 +1368,9 @@ var _scan_static: Array[Dictionary] = []
 var _scan_dynamic: Array[Node] = []
 var _scan_lights: Array[Node3D] = []
 var _scan_env: Dictionary = {}
+var _scan_job: Dictionary = {}
+var _pack_job: Dictionary = {}
+var _latest_bubble := Vector4.ZERO
 # What the TLAS was last built from (render thread): skip the rebuild when it's unchanged.
 var _tlas_source: Array = []
 var _tlas_generation := 0
@@ -1604,7 +1640,7 @@ func _initialize_rt() -> void:
 	copy_pipeline = rd.compute_pipeline_create(copy_shader)
 
 	var empty_ubo := PackedByteArray()
-	empty_ubo.resize(384)
+	empty_ubo.resize(416)
 	params_ubo = rd.uniform_buffer_create(empty_ubo.size(), empty_ubo)
 
 	var samp_state := RDSamplerState.new()
@@ -1881,51 +1917,84 @@ func _sync_scene_from_main_thread() -> void:
 	var bubble := _bubble_sphere(root)  # xyz = centre, w = radius (w <= 0: no bubble)
 	var centre := Vector3(bubble.x, bubble.y, bubble.z)
 
-	# Inside the bubble, reuse the last full scan until the centre has moved
-	# bubble_rescan_distance or bubble_rescan_seconds have passed: only lights and
-	# nodes in the `rt_dynamic` group are re-read every frame.
-	if (bubble.w > 0.0 and _scan_valid
-			and centre.distance_to(_scan_centre) <= bubble_rescan_distance
-			and Time.get_ticks_msec() - _scan_msec < int(bubble_rescan_seconds * 1000.0)):
-		for ln in _scan_lights:
-			if is_instance_valid(ln) and ln.is_visible_in_tree():
-				var ld := _light_entry(ln, bubble)
-				if not ld.is_empty():
-					frame_lights.append(ld)
-		if _scan_dynamic.is_empty():
-			frame_instances = _scan_static  # the same array: the render thread skips the TLAS rebuild
-		else:
-			frame_instances = _scan_static.duplicate()
-			for dn in _scan_dynamic:
-				if is_instance_valid(dn) and dn.is_visible_in_tree():
-					_gather_geometry(dn, bubble, new_surfaces, new_textures, frame_instances, seen_keys)
-		_mutex.lock()
-		if not new_surfaces.is_empty():
-			_pending_new_surfaces.append_array(new_surfaces)
-		if not new_textures.is_empty():
-			_pending_new_textures.append_array(new_textures)
-		_latest_instances = frame_instances
-		_latest_lights = frame_lights
-		_latest_env_sky = _scan_env
-		_mutex.unlock()
-		stats["sync_ms"] = float(Time.get_ticks_usec() - t_sync) / 1000.0
-		return
+	# With a bubble, the last full scan (gathered wider by bubble_rescan_distance) is
+	# reused; once the centre has moved that far (or bubble_rescan_seconds passed) a
+	# new scan runs in slices of at most bubble_scan_budget_ms per frame and replaces
+	# it when done. Lights and `rt_dynamic` nodes are re-read every frame. Without a
+	# bubble, on the first frame, or after a jump of 2x the rescan distance, the scan
+	# runs in one go.
+	var moved := centre.distance_to(_scan_centre)
+	if bubble.w <= 0.0 or not _scan_valid or moved > bubble_rescan_distance * 2.0:
+		_scan_job = _scan_begin(root, bubble)
+		_scan_step(_scan_job, -1)
+		_scan_commit(_scan_job)
+		_scan_job = {}
+	else:
+		var due := (moved > bubble_rescan_distance
+				or Time.get_ticks_msec() - _scan_msec >= int(bubble_rescan_seconds * 1000.0))
+		if _scan_job.is_empty() and due:
+			_scan_job = _scan_begin(root, bubble)
+		if not _scan_job.is_empty() and _scan_step(_scan_job, int(bubble_scan_budget_ms * 1000.0)):
+			_scan_commit(_scan_job)
+			_scan_job = {}
 
-	# Full scan. With a bubble, gather a little wider (by the rescan distance) so
-	# nothing pops in before the next scan.
+	for ln in _scan_lights:
+		if is_instance_valid(ln) and ln.is_visible_in_tree():
+			var ld := _light_entry(ln, bubble)
+			if not ld.is_empty():
+				frame_lights.append(ld)
+	if _scan_dynamic.is_empty():
+		frame_instances = _scan_static  # the same array: the render thread skips the TLAS rebuild
+	else:
+		frame_instances = _scan_static.duplicate()
+		for dn in _scan_dynamic:
+			if is_instance_valid(dn) and dn.is_visible_in_tree():
+				_gather_geometry(dn, bubble, new_surfaces, new_textures, frame_instances, seen_keys)
+	_mutex.lock()
+	if not new_surfaces.is_empty():
+		_pending_new_surfaces.append_array(new_surfaces)
+	if not new_textures.is_empty():
+		_pending_new_textures.append_array(new_textures)
+	_latest_instances = frame_instances
+	_latest_lights = frame_lights
+	_latest_env_sky = _scan_env
+	_latest_bubble = bubble
+	_mutex.unlock()
+	stats["sync_ms"] = float(Time.get_ticks_usec() - t_sync) / 1000.0
+
+
+## A scan of the scene tree that can run in slices (see _scan_step).
+func _scan_begin(root: Node, bubble: Vector4) -> Dictionary:
 	var scan_bubble := bubble
 	if bubble.w > 0.0:
-		scan_bubble.w += bubble_rescan_distance
+		scan_bubble.w += bubble_rescan_distance  # a little wider, so nothing pops in before the next scan
+	var stack: Array[Node] = [root]
 	var static_instances: Array[Dictionary] = []
 	var dynamic_nodes: Array[Node] = []
 	var light_nodes: Array[Node3D] = []
+	var new_surfaces: Array[Dictionary] = []
+	var new_textures: Array[Dictionary] = []
+	return {
+		"stack": stack, "bubble": bubble, "scan_bubble": scan_bubble,
+		"centre": Vector3(bubble.x, bubble.y, bubble.z),
+		"static": static_instances, "dynamic": dynamic_nodes, "lights": light_nodes,
+		"env": {}, "seen": {}, "new_surfaces": new_surfaces, "new_textures": new_textures,
+	}
 
-	var stack: Array[Node] = [root]
+
+## Walks the scan's nodes until done (true) or `budget_usec` is spent (< 0: no limit).
+func _scan_step(job: Dictionary, budget_usec: int) -> bool:
+	var t0 := Time.get_ticks_usec()
+	var stack: Array[Node] = job["stack"]
+	var env_sky: Dictionary = job["env"]
+	var n := 0
 	while not stack.is_empty():
+		n += 1
+		if budget_usec >= 0 and (n & 15) == 0 and Time.get_ticks_usec() - t0 > budget_usec:
+			return false
 		var node: Node = stack.pop_back()
-		if node is Node3D and not node.visible:
+		if not is_instance_valid(node) or (node is Node3D and not node.visible):
 			continue
-
 		for child in node.get_children():
 			stack.append(child)
 
@@ -1953,30 +2022,26 @@ func _sync_scene_from_main_thread() -> void:
 							"ground": phsm.ground_color,
 						}, true)
 		elif node is Light3D:
-			light_nodes.append(node)
-			var ld := _light_entry(node, bubble)
-			if not ld.is_empty():
-				frame_lights.append(ld)
+			job["lights"].append(node)
 		elif node is MeshInstance3D or node is MultiMeshInstance3D or node is CSGShape3D:
 			if node.is_in_group(&"rt_dynamic"):
-				dynamic_nodes.append(node)
-				_gather_geometry(node, bubble, new_surfaces, new_textures, frame_instances, seen_keys)
+				job["dynamic"].append(node)
 			else:
-				_gather_geometry(node, scan_bubble, new_surfaces, new_textures, static_instances, seen_keys)
+				_gather_geometry(node, job["scan_bubble"], job["new_surfaces"], job["new_textures"], job["static"], job["seen"])
+	return true
 
-	# Keep this scan for the frames that follow.
+
+## Makes a finished scan the current one.
+func _scan_commit(job: Dictionary) -> void:
+	var bubble: Vector4 = job["bubble"]
 	_scan_valid = bubble.w > 0.0
-	_scan_centre = centre
+	_scan_centre = job["centre"]
 	_scan_msec = Time.get_ticks_msec()
-	_scan_static = static_instances
-	_scan_dynamic = dynamic_nodes
-	_scan_lights = light_nodes
-	_scan_env = env_sky
-	if frame_instances.is_empty():
-		frame_instances = static_instances
-	else:
-		frame_instances.append_array(static_instances)
-
+	_scan_static = job["static"]
+	_scan_dynamic = job["dynamic"]
+	_scan_lights = job["lights"]
+	_scan_env = job["env"]
+	var seen_keys: Dictionary = job["seen"]
 	var removed_keys: Array[String] = []
 	for k in _known_surface_keys.keys():
 		if not seen_keys.has(k):
@@ -1986,20 +2051,16 @@ func _sync_scene_from_main_thread() -> void:
 				removed_keys.append(str(k))
 			else:
 				_known_surface_keys[k] = missing_count
-
 	_mutex.lock()
-	if not new_surfaces.is_empty():
-		_pending_new_surfaces.append_array(new_surfaces)
-	if not new_textures.is_empty():
-		_pending_new_textures.append_array(new_textures)
+	var ns: Array[Dictionary] = job["new_surfaces"]
+	var nt: Array[Dictionary] = job["new_textures"]
+	if not ns.is_empty():
+		_pending_new_surfaces.append_array(ns)
+	if not nt.is_empty():
+		_pending_new_textures.append_array(nt)
 	if not removed_keys.is_empty():
 		_pending_removed_keys.append_array(removed_keys)
-	_latest_instances = frame_instances
-	_latest_lights = frame_lights
-	_latest_env_sky = env_sky
 	_mutex.unlock()
-	stats["sync_ms"] = float(Time.get_ticks_usec() - t_sync) / 1000.0
-
 
 func _extract_surface_arrays(mesh: Mesh, surface_idx: int) -> Dictionary:
 	var arrays := mesh.surface_get_arrays(surface_idx)
@@ -2233,6 +2294,7 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 	var frame_instances := _latest_instances
 	var frame_lights := _latest_lights
 	var frame_env_sky: Dictionary = _latest_env_sky
+	var frame_bubble: Vector4 = _latest_bubble
 	_mutex.unlock()
 
 	var mega_dirty := false
@@ -2281,92 +2343,20 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 	var reuse_tlas: bool = (is_same(frame_instances, _tlas_source) and not mega_dirty
 			and new_textures.is_empty() and _tlas_built_generation == _tlas_generation and tlas.is_valid())
 	if not reuse_tlas:
-		var rd_instances: Array[RDAccelerationStructureInstance] = []
-		var valid_entries: Array[Dictionary] = []
-		for item in frame_instances:
-			if _blas_cache.has(item.get("key", "")):
-				valid_entries.append(item)
-
-		if valid_entries.is_empty():
-			return
-
-		_ensure_tlas_capacity(valid_entries.size())
-
-		var inst_bytes := PackedByteArray()
-		inst_bytes.resize(valid_entries.size() * 80)
-		var tlas_signature := PackedByteArray()
-		tlas_signature.resize(valid_entries.size() * 48)
-
-		for idx in range(valid_entries.size()):
-			var item := valid_entries[idx]
-			var blas_info: Dictionary = _blas_cache[item["key"]]
-			var xform: Transform3D = item["transform"]
-
-			var rdi := RDAccelerationStructureInstance.new()
-			rdi.blas = blas_info["blas"]
-			rdi.hit_sbt_range = sbt_range
-			rdi.id = idx
-			rdi.mask = 0xFF
-			rdi.transform = xform
-			rd_instances.append(rdi)
-
-			var off := idx * 80
-			var albedo: Color = item.get("albedo", Color.WHITE)
-			var emission: Color = item.get("emission", Color.BLACK)
-			var uv_s: Vector2 = item.get("uv_scale", Vector2.ONE)
-			var uv_o: Vector2 = item.get("uv_offset", Vector2.ZERO)
-
-			inst_bytes.encode_float(off + 0, albedo.r)
-			inst_bytes.encode_float(off + 4, albedo.g)
-			inst_bytes.encode_float(off + 8, albedo.b)
-			inst_bytes.encode_float(off + 12, albedo.a)
-
-			inst_bytes.encode_float(off + 16, float(item.get("roughness", 0.5)))
-			inst_bytes.encode_float(off + 20, float(item.get("metallic", 0.0)))
-			inst_bytes.encode_float(off + 24, float(item.get("emission_energy", 0.0)))
-			inst_bytes.encode_float(off + 28, float(_tex_id_to_layer.get(item.get("tex_id", -1), -1)))
-
-			inst_bytes.encode_float(off + 32, emission.r)
-			inst_bytes.encode_float(off + 36, emission.g)
-			inst_bytes.encode_float(off + 40, emission.b)
-			inst_bytes.encode_float(off + 44, float(item.get("ior", 0.0)))
-
-			inst_bytes.encode_u32(off + 48, blas_info["first_index"])
-			inst_bytes.encode_u32(off + 52, blas_info["first_vertex"])
-			inst_bytes.encode_u32(off + 56, 0)
-			inst_bytes.encode_u32(off + 60, 0)
-
-			inst_bytes.encode_float(off + 64, uv_s.x)
-			inst_bytes.encode_float(off + 68, uv_s.y)
-			inst_bytes.encode_float(off + 72, uv_o.x)
-			inst_bytes.encode_float(off + 76, uv_o.y)
-
-			var s_off := idx * 48
-			tlas_signature.encode_float(s_off + 0, xform.basis.x.x)
-			tlas_signature.encode_float(s_off + 4, xform.basis.x.y)
-			tlas_signature.encode_float(s_off + 8, xform.basis.x.z)
-			tlas_signature.encode_float(s_off + 12, xform.basis.y.x)
-			tlas_signature.encode_float(s_off + 16, xform.basis.y.y)
-			tlas_signature.encode_float(s_off + 20, xform.basis.y.z)
-			tlas_signature.encode_float(s_off + 24, xform.basis.z.x)
-			tlas_signature.encode_float(s_off + 28, xform.basis.z.y)
-			tlas_signature.encode_float(s_off + 32, xform.basis.z.z)
-			tlas_signature.encode_float(s_off + 36, xform.origin.x)
-			tlas_signature.encode_float(s_off + 40, xform.origin.y)
-			tlas_signature.encode_float(s_off + 44, xform.origin.z)
-
-		var combined_inst := PackedByteArray()
-		combined_inst.append_array(inst_bytes)
-		combined_inst.append_array(tlas_signature)
-
-		scene_changed = mega_dirty or not new_textures.is_empty() or (combined_inst != _prev_inst_bytes)
-		_prev_inst_bytes = combined_inst
-
-		rd.buffer_update(instances_ssbo, 0, inst_bytes.size(), inst_bytes)
-		rd.tlas_build(tlas, rd_instances)
-		stats["tlas_instances"] = rd_instances.size()
-		_tlas_source = frame_instances
-		_tlas_built_generation = _tlas_generation
+		# Only the instance list changed (a bubble rescan, no moving objects): pack the
+		# new list over several frames and keep tracing the old TLAS meanwhile.
+		var can_slice: bool = (rt_radius > 0.0 and _scan_dynamic.is_empty() and not mega_dirty
+				and new_textures.is_empty() and tlas.is_valid() and _tlas_built_generation == _tlas_generation)
+		if not can_slice or _pack_job.is_empty() or not is_same(_pack_job["source"], frame_instances):
+			_pack_job = _pack_begin(frame_instances, sbt_range)
+		var done := _pack_step(_pack_job, int(bubble_scan_budget_ms * 1000.0) if can_slice else -1)
+		if done:
+			if _pack_job["entries"].is_empty():
+				_pack_job = {}
+				return
+			if _pack_commit(_pack_job) or mega_dirty or not new_textures.is_empty():
+				scene_changed = true
+			_pack_job = {}
 	stats["render_cpu_ms"] = float(Time.get_ticks_usec() - t_render) / 1000.0
 
 	var active_lights := frame_lights
@@ -2546,6 +2536,8 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 		for col in [cur_vp.x, cur_vp.y, cur_vp.z, cur_vp.w]:
 			ubo_data.append_array([col.x, col.y, col.z, col.w])
 		ubo_data.append_array([hybrid_gi_strength if hybrid_on else 0.0, hybrid_gi_distance, 0.0, 0.0])
+		ubo_data.append_array([frame_bubble.x, frame_bubble.y, frame_bubble.z, frame_bubble.w if raster_fallback else 0.0])
+		ubo_data.append_array([minf(bubble_fade, frame_bubble.w), 0.0, 0.0, 0.0])
 		var ubo_bytes := ubo_data.to_byte_array()
 		rd.buffer_update(params_ubo, 0, ubo_bytes.size(), ubo_bytes)
 		_frame_index = (_frame_index + 1) % 65536
@@ -2705,6 +2697,102 @@ func _update_light_grid(sorted_lights: Array, n_dir: int, cam: Vector3) -> void:
 		rd.buffer_update(light_grid_ssbo, 0, bytes.size(), bytes)
 		_prev_grid_bytes = bytes
 	_light_grid_params = Vector4(ox, oz, cell, float(LIGHT_GRID_DIM))
+
+
+## TLAS packing that can run in slices: the GPU instance data (material, offsets) and
+## the RD instance list for every frame instance whose BLAS exists.
+func _pack_begin(source: Array, hit_range: int) -> Dictionary:
+	var entries: Array[Dictionary] = []
+	for item in source:
+		if _blas_cache.has(item.get("key", "")):
+			entries.append(item)
+	var inst_bytes := PackedByteArray()
+	inst_bytes.resize(entries.size() * 80)
+	var sig := PackedFloat32Array()
+	sig.resize(entries.size() * 12)
+	var rd_instances: Array[RDAccelerationStructureInstance] = []
+	return {"source": source, "entries": entries, "idx": 0, "bytes": inst_bytes, "sig": sig,
+			"rd": rd_instances, "hit_range": hit_range}
+
+
+func _pack_step(job: Dictionary, budget_usec: int) -> bool:
+	var t0 := Time.get_ticks_usec()
+	var entries: Array[Dictionary] = job["entries"]
+	var inst_bytes: PackedByteArray = job["bytes"]
+	var rd_instances: Array[RDAccelerationStructureInstance] = job["rd"]
+	var sig: PackedFloat32Array = job["sig"]
+	var idx: int = job["idx"]
+	while idx < entries.size():
+		if budget_usec >= 0 and (idx & 63) == 0 and Time.get_ticks_usec() - t0 > budget_usec:
+			job["idx"] = idx
+			job["bytes"] = inst_bytes
+			job["sig"] = sig
+			return false
+		var item := entries[idx]
+		var blas_info: Dictionary = _blas_cache[item["key"]]
+		var rdi := RDAccelerationStructureInstance.new()
+		rdi.blas = blas_info["blas"]
+		rdi.hit_sbt_range = job["hit_range"]
+		rdi.id = idx
+		rdi.mask = 0xFF
+		var xform: Transform3D = item["transform"]
+		rdi.transform = xform
+		rd_instances.append(rdi)
+		var so := idx * 12
+		sig[so] = xform.basis.x.x; sig[so + 1] = xform.basis.x.y; sig[so + 2] = xform.basis.x.z
+		sig[so + 3] = xform.basis.y.x; sig[so + 4] = xform.basis.y.y; sig[so + 5] = xform.basis.y.z
+		sig[so + 6] = xform.basis.z.x; sig[so + 7] = xform.basis.z.y; sig[so + 8] = xform.basis.z.z
+		sig[so + 9] = xform.origin.x; sig[so + 10] = xform.origin.y; sig[so + 11] = xform.origin.z
+
+		var off := idx * 80
+		var albedo: Color = item.get("albedo", Color.WHITE)
+		var emission: Color = item.get("emission", Color.BLACK)
+		var uv_s: Vector2 = item.get("uv_scale", Vector2.ONE)
+		var uv_o: Vector2 = item.get("uv_offset", Vector2.ZERO)
+		inst_bytes.encode_float(off + 0, albedo.r)
+		inst_bytes.encode_float(off + 4, albedo.g)
+		inst_bytes.encode_float(off + 8, albedo.b)
+		inst_bytes.encode_float(off + 12, albedo.a)
+		inst_bytes.encode_float(off + 16, float(item.get("roughness", 0.5)))
+		inst_bytes.encode_float(off + 20, float(item.get("metallic", 0.0)))
+		inst_bytes.encode_float(off + 24, float(item.get("emission_energy", 0.0)))
+		inst_bytes.encode_float(off + 28, float(_tex_id_to_layer.get(item.get("tex_id", -1), -1)))
+		inst_bytes.encode_float(off + 32, emission.r)
+		inst_bytes.encode_float(off + 36, emission.g)
+		inst_bytes.encode_float(off + 40, emission.b)
+		inst_bytes.encode_float(off + 44, float(item.get("ior", 0.0)))
+		inst_bytes.encode_u32(off + 48, blas_info["first_index"])
+		inst_bytes.encode_u32(off + 52, blas_info["first_vertex"])
+		inst_bytes.encode_u32(off + 56, 0)
+		inst_bytes.encode_u32(off + 60, 0)
+		inst_bytes.encode_float(off + 64, uv_s.x)
+		inst_bytes.encode_float(off + 68, uv_s.y)
+		inst_bytes.encode_float(off + 72, uv_o.x)
+		inst_bytes.encode_float(off + 76, uv_o.y)
+		idx += 1
+	job["idx"] = idx
+	job["bytes"] = inst_bytes
+	job["sig"] = sig
+	return true
+
+
+## Uploads a finished pack and rebuilds the TLAS; false if it's identical to the last
+## one (then nothing is rebuilt and accumulation goes on).
+func _pack_commit(job: Dictionary) -> bool:
+	var entries: Array[Dictionary] = job["entries"]
+	var inst_bytes: PackedByteArray = job["bytes"]
+	var combined := inst_bytes.duplicate()
+	combined.append_array((job["sig"] as PackedFloat32Array).to_byte_array())
+	_tlas_source = job["source"]
+	if combined == _prev_inst_bytes and tlas.is_valid() and _tlas_built_generation == _tlas_generation:
+		return false
+	_prev_inst_bytes = combined
+	_ensure_tlas_capacity(entries.size())
+	rd.buffer_update(instances_ssbo, 0, inst_bytes.size(), inst_bytes)
+	rd.tlas_build(tlas, job["rd"])
+	stats["tlas_instances"] = entries.size()
+	_tlas_built_generation = _tlas_generation
+	return true
 
 
 ## Hybrid GI: Godot's colour -> state's scene texture, before the trace changes it.
