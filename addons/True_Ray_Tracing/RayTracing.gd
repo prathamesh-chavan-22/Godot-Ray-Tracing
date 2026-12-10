@@ -18,7 +18,7 @@ enum DebugMode {
 }
 
 const TEX_ARRAY_SIZE := 512
-const SCRIPT_SCHEMA_VERSION := 5
+const SCRIPT_SCHEMA_VERSION := 6
 
 @export_group("Ray Tracing")
 @export var render_in_editor: bool = true
@@ -40,6 +40,15 @@ const SCRIPT_SCHEMA_VERSION := 5
 @export_range(0, 4) var hybrid_light_samples: int = 1
 ## Hybrid mode: at most this many lights per frame (the brightest near the camera).
 @export_range(1, 256) var hybrid_max_lights: int = 64
+## Hybrid mode: while the camera moves, reuse last frame's lighting where the same
+## surface was (reprojection), instead of starting from one noisy sample.
+@export var hybrid_temporal: bool = true
+## Hybrid mode: while moving, trace each pixel only 1 frame in 4 (a rotating 2x2
+## pattern) and reuse its history in between: about 4x cheaper.
+@export var hybrid_interleave: bool = true
+## Hybrid mode: edge-aware smoothing of the lighting factor while it's still noisy
+## (fades out as a still image converges). 0 = off.
+@export_range(0.0, 1.0) var hybrid_filter_strength: float = 1.0
 @export_range(0.0, 1.0) var ambient_strength: float = 0.12
 @export_range(0.0, 1.0) var shadow_reflection_dampening: float = 0.35
 @export var sync_world_environment: bool = true
@@ -120,7 +129,10 @@ layout(set = 0, binding = 2, std140) uniform SceneParams {
 	vec4 hybrid_params;       // x = P[2][2], y = P[3][2] (view projection), z = hybrid on, w = raster fallback (bubble on)
 	vec4 hybrid_ambient;      // rgb = flat ambient light, w = sky ambient energy (if > 0: eval_sky(N) * w instead)
 	vec4 light_grid;          // hybrid light grid: x/y = world x/z of its corner, z = cell size, w = cells per side (0 = off)
-	vec4 light_grid2;         // x = number of directional lights (first in the buffer)
+	vec4 light_grid2;         // x = number of directional lights (first in the buffer),
+	                          // y = 1 if the hybrid filter pass applies the factor, z = interleave on
+	mat4 prev_view_proj;      // last frame's world -> clip (hybrid reprojection)
+	vec4 prev_cam;            // xyz = last frame's camera position, w = 1 if the history is usable
 } params;
 
 // Hybrid mode: Godot's own buffers for this view (1x1 placeholders when off).
@@ -163,6 +175,8 @@ layout(set = 0, binding = 6, std430) readonly buffer LightBuffer {
 
 layout(set = 0, binding = 8, rgba32f) uniform image2D accum_image;
 layout(set = 0, binding = 9, rgba16f) uniform writeonly image2D gbuffer_image;
+// Hybrid: last frame's factor (rgb) and camera distance (a), for reprojection.
+layout(set = 0, binding = 14, rgba32f) uniform readonly image2D history_image;
 
 uint pcg_hash(uint v) {
 	uint state = v * 747796405u + 2891336453u;
@@ -535,10 +549,41 @@ void main() {
 		vec3 N = hybrid_world_normal(pixel);
 		float cam_dist = distance(wp.xyz, params.cam_to_world[3].xyz);
 		vec3 ratio;
+		// While the camera moves (sample_count == 1), reuse last frame's factor where the
+		// same surface was: reproject, and reject if its distance from the last camera
+		// doesn't match (newly revealed or moving surfaces).
+		bool moving = use_accum && sample_count <= 1;
+		bool hist_ok = false;
+		vec3 hist = vec3(1.0);
+		if (moving && params.prev_cam.w > 0.5) {
+			vec4 c = params.prev_view_proj * vec4(wp.xyz, 1.0);
+			if (c.w > 0.0) {
+				ivec2 pp = ivec2(floor((c.xy / c.w * 0.5 + 0.5) * vec2(img_size)));
+				if (all(greaterThanEqual(pp, ivec2(0))) && all(lessThan(pp, img_size))) {
+					vec4 h = imageLoad(history_image, pp);
+					float expect = distance(wp.xyz, params.prev_cam.xyz);
+					if (h.a > 0.0 && abs(h.a - expect) < 0.05 + 0.02 * expect) {
+						hist = h.rgb;
+						hist_ok = true;
+					}
+				}
+			}
+		}
+		// Interleave: while moving, a pixel with good history is traced 1 frame in 4, in
+		// 8x8 tiles so whole GPU thread groups skip together (per pixel they'd still wait).
+		ivec2 tile = pixel >> 3;
+		bool skip_trace = hist_ok && params.light_grid2.z > 0.5
+				&& ((tile.x & 1) | ((tile.y & 1) << 1)) != (int(params.env_params.w) & 3);
 		if (use_accum && sample_count > max_samples) {
 			ratio = imageLoad(accum_image, pixel).rgb;  // converged
+		} else if (skip_trace) {
+			ratio = hist;
+			imageStore(accum_image, pixel, vec4(ratio, cam_dist));
 		} else {
 			int h_spf = use_accum ? clamp((int(params.accum_params.w + 0.5) >> 3) & 15, 1, 8) : 1;
+			if (moving && !hist_ok && params.prev_cam.w > 0.5) {
+				h_spf = max(h_spf, 4);  // just revealed: no history, so start from more samples
+			}
 			ratio = vec3(0.0);
 			for (int s = 0; s < h_spf; s++) {
 				uint rng = pcg_hash(uint(pixel.x) * 1973u + uint(pixel.y) * 9277u
@@ -550,11 +595,16 @@ void main() {
 			if (use_accum) {
 				if (sample_count > 1) {
 					ratio = mix(imageLoad(accum_image, pixel).rgb, ratio, 1.0 / float(sample_count));
+				} else if (hist_ok) {
+					ratio = mix(hist, ratio, 0.3);
 				}
-				imageStore(accum_image, pixel, vec4(ratio, 1.0));
+				imageStore(accum_image, pixel, vec4(ratio, cam_dist));
 			}
 		}
 		imageStore(gbuffer_image, pixel, vec4(N, cam_dist));
+		if (params.light_grid2.y > 0.5) {
+			return;  // the filter pass smooths the factor and applies it
+		}
 		vec4 raster = imageLoad(color_image, pixel);
 		imageStore(color_image, pixel, dbg == 10 ? vec4(ratio, 1.0) : vec4(raster.rgb * ratio, raster.a));
 		return;
@@ -1014,6 +1064,77 @@ void main() {
 }
 """
 
+## Hybrid mode's filter: an edge-aware (depth, normal, value) separable blur of the
+## lighting factor. Pass 0 (x axis): accum -> temp. Pass 1 (y axis): temp -> it
+## multiplies Godot's colour by the result.
+const HYBRID_FILTER_SOURCE := """
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba32f) uniform readonly image2D accum_image;
+layout(set = 0, binding = 1, rgba16f) uniform readonly image2D gbuffer_image;
+layout(set = 0, binding = 2, rgba16f) uniform image2D temp_image;
+layout(set = 0, binding = 3, rgba16f) uniform image2D color_image;
+
+layout(push_constant, std430) uniform FilterPush {
+	ivec2 axis;
+	float blend;
+	int pass_index;
+	int show_ratio;
+	int pad0;
+	int pad1;
+	int pad2;
+} push;
+
+const float KERNEL[7] = float[7](0.0702, 0.1311, 0.1907, 0.2160, 0.1907, 0.1311, 0.0702);
+
+vec3 load_src(ivec2 q) {
+	return push.pass_index == 0 ? imageLoad(accum_image, q).rgb : imageLoad(temp_image, q).rgb;
+}
+
+void main() {
+	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 img_size = imageSize(color_image);
+	if (pixel.x >= img_size.x || pixel.y >= img_size.y) {
+		return;
+	}
+	vec4 gb = imageLoad(gbuffer_image, pixel);
+	if (gb.w < 0.0) {
+		return;  // sky or raster-only pixel: leave it alone
+	}
+	vec3 center = load_src(pixel);
+	vec3 sum = center * KERNEL[3];
+	float sum_w = KERNEL[3];
+	float inv_depth = 1.0 / max(gb.w * 0.03, 0.02);
+	for (int d = -3; d <= 3; d++) {
+		if (d == 0) {
+			continue;
+		}
+		ivec2 q = clamp(pixel + push.axis * d * 2, ivec2(0), img_size - ivec2(1));
+		vec4 qgb = imageLoad(gbuffer_image, q);
+		if (qgb.w < 0.0) {
+			continue;
+		}
+		float wn = max(dot(gb.xyz, qgb.xyz), 0.0);
+		wn *= wn; wn *= wn; wn *= wn; wn *= wn;
+		float wz = exp(-abs(gb.w - qgb.w) * inv_depth);
+		vec3 v = load_src(q);
+		float wv = exp(-length(v - center) * 1.5);
+		float w = KERNEL[d + 3] * wn * wz * wv;
+		sum += v * w;
+		sum_w += w;
+	}
+	vec3 ratio = mix(center, sum / sum_w, push.blend);
+	if (push.pass_index == 0) {
+		imageStore(temp_image, pixel, vec4(ratio, 1.0));
+	} else {
+		vec4 raster = imageLoad(color_image, pixel);
+		imageStore(color_image, pixel, push.show_ratio == 1 ? vec4(ratio, 1.0) : vec4(raster.rgb * ratio, raster.a));
+	}
+}
+"""
+
 const DENOISE_COMPUTE_SOURCE := """
 #version 460
 
@@ -1100,6 +1221,8 @@ var sbt: RID
 var sbt_range: int = 0
 
 var denoise_shader: RID
+var hybrid_filter_shader: RID
+var hybrid_filter_pipeline: RID
 var denoise_pipeline: RID
 
 var params_ubo: RID
@@ -1175,11 +1298,11 @@ func _notification(what: int) -> void:
 		var uniform_sets_to_free: Array[RID] = []
 		var textures_to_free: Array[RID] = []
 		for entry in _view_states.values():
-			for s_key in ["set", "denoise_set_0", "denoise_set_1"]:
+			for s_key in ["set", "denoise_set_0", "denoise_set_1", "filter_set"]:
 				var u: RID = entry.get(s_key, RID())
 				if u.is_valid():
 					uniform_sets_to_free.append(u)
-			for t_key in ["accum_rid", "gbuffer_rid", "denoise_temp_rid"]:
+			for t_key in ["accum_rid", "gbuffer_rid", "denoise_temp_rid", "history_rid"]:
 				var t: RID = entry.get(t_key, RID())
 				if t.is_valid():
 					textures_to_free.append(t)
@@ -1274,6 +1397,12 @@ func _free_all_rt_resources_on_render_thread() -> void:
 	if denoise_shader.is_valid():
 		rd.free_rid(denoise_shader)
 		denoise_shader = RID()
+	if hybrid_filter_pipeline.is_valid():
+		rd.free_rid(hybrid_filter_pipeline)
+		hybrid_filter_pipeline = RID()
+	if hybrid_filter_shader.is_valid():
+		rd.free_rid(hybrid_filter_shader)
+		hybrid_filter_shader = RID()
 	if raytracing_pipeline.is_valid():
 		rd.free_rid(raytracing_pipeline)
 		raytracing_pipeline = RID()
@@ -1373,8 +1502,20 @@ func _initialize_rt() -> void:
 	denoise_shader = rd.shader_create_from_spirv(d_spirv)
 	denoise_pipeline = rd.compute_pipeline_create(denoise_shader)
 
+	var f_src := RDShaderSource.new()
+	f_src.language = RenderingDevice.SHADER_LANGUAGE_GLSL
+	f_src.source_compute = HYBRID_FILTER_SOURCE
+	var f_spirv := rd.shader_compile_spirv_from_source(f_src)
+	var f_err := f_spirv.get_stage_compile_error(RenderingDevice.SHADER_STAGE_COMPUTE)
+	if not f_err.is_empty():
+		push_error("RayTracingCompositorEffect: hybrid filter shader failed to compile:\n%s" % f_err)
+		rt_supported = false
+		return
+	hybrid_filter_shader = rd.shader_create_from_spirv(f_spirv)
+	hybrid_filter_pipeline = rd.compute_pipeline_create(hybrid_filter_shader)
+
 	var empty_ubo := PackedByteArray()
-	empty_ubo.resize(224)
+	empty_ubo.resize(304)
 	params_ubo = rd.uniform_buffer_create(empty_ubo.size(), empty_ubo)
 
 	var samp_state := RDSamplerState.new()
@@ -1969,7 +2110,8 @@ func _create_storage_tex(size: Vector2i, format: RenderingDevice.DataFormat) -> 
 	fmt.width = size.x
 	fmt.height = size.y
 	fmt.format = format
-	fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_STORAGE_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT
+	fmt.usage_bits = (RenderingDevice.TEXTURE_USAGE_STORAGE_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT
+			| RenderingDevice.TEXTURE_USAGE_CAN_COPY_TO_BIT)
 	return rd.texture_create(fmt, RDTextureView.new())
 
 
@@ -2261,9 +2403,14 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 
 		var sample_count_param := 0.0
 		var curr_sample := 0
+		# Last frame's camera, for hybrid reprojection.
+		var prev_cam: Transform3D = state.get("prev_cam", Transform3D())
+		var prev_proj: Projection = state.get("prev_proj", Projection())
+		var prev_vp: Projection = prev_proj * Projection(prev_cam.affine_inverse())
+		var prev_cam_pos: Vector3 = prev_cam.origin
+		var history_ok: bool = (hybrid_on and hybrid_temporal and state.has("prev_cam")
+				and state.get("prev_params", []) == params_sig and bool(state.get("history_filled", false)))
 		if temporal_accumulation:
-			var prev_cam: Transform3D = state.get("prev_cam", Transform3D())
-			var prev_proj: Projection = state.get("prev_proj", Projection())
 			var cam_moved: bool = not cam_tr.is_equal_approx(prev_cam) or proj != prev_proj
 			var params_changed: bool = (state.get("prev_params", []) != params_sig)
 			if cam_moved or params_changed or scene_changed:
@@ -2280,6 +2427,13 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 		else:
 			state["sample_count"] = 0
 
+		# Hybrid filter: full while moving, fading out as a still image converges.
+		var filter_blend := 0.0
+		if hybrid_on and hybrid_filter_strength > 0.0 and (debug_mode == DebugMode.FULL_RAYTRACED or debug_mode == DebugMode.HYBRID_LIGHT_RATIO):
+			var fade_t := clampf(float(curr_sample - 1) / 47.0, 0.0, 1.0) if temporal_accumulation else 0.0
+			filter_blend = hybrid_filter_strength * (1.0 - fade_t)
+			if curr_sample > max_accumulated_samples:
+				filter_blend = 0.0
 		var ubo_data := PackedFloat32Array([
 			cam_tr.basis.x.x, cam_tr.basis.x.y, cam_tr.basis.x.z, 0.0,
 			cam_tr.basis.y.x, cam_tr.basis.y.y, cam_tr.basis.y.z, 0.0,
@@ -2294,9 +2448,13 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 			proj.z.z, proj.w.z, 1.0 if hybrid_on else 0.0, 1.0 if raster_fallback else 0.0,
 			hybrid_amb.r, hybrid_amb.g, hybrid_amb.b, hybrid_amb_sky,
 			_light_grid_params.x, _light_grid_params.y, _light_grid_params.z, _light_grid_params.w,
-			float(n_directional), 0.0, 0.0, 0.0,
-		]).to_byte_array()
-		rd.buffer_update(params_ubo, 0, ubo_data.size(), ubo_data)
+			float(n_directional), 1.0 if filter_blend > 0.005 else 0.0, 1.0 if hybrid_interleave else 0.0, 0.0,
+		])
+		for col in [prev_vp.x, prev_vp.y, prev_vp.z, prev_vp.w]:
+			ubo_data.append_array([col.x, col.y, col.z, col.w])
+		ubo_data.append_array([prev_cam_pos.x, prev_cam_pos.y, prev_cam_pos.z, 1.0 if history_ok else 0.0])
+		var ubo_bytes := ubo_data.to_byte_array()
+		rd.buffer_update(params_ubo, 0, ubo_bytes.size(), ubo_bytes)
 		_frame_index = (_frame_index + 1) % 65536
 
 		if view == 0:
@@ -2306,6 +2464,14 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 		rd.raytracing_list_bind_uniform_set(ray_list, uniform_set, 0)
 		rd.raytracing_list_trace_rays(ray_list, 0, sbt, size.x, size.y, 1)
 		rd.raytracing_list_end()
+
+		if hybrid_on:
+			if hybrid_temporal and temporal_accumulation:
+				rd.texture_copy(state["accum_rid"], state["history_rid"], Vector3.ZERO, Vector3.ZERO,
+						Vector3(size.x, size.y, 1), 0, 0, 0, 0)
+				state["history_filled"] = true
+			if filter_blend > 0.005:
+				_run_hybrid_filter(state, color_image, filter_blend, wg_x, wg_y)
 
 		var should_denoise := (
 			denoiser_enabled
@@ -2360,12 +2526,12 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 
 
 func _free_state_resources(entry: Dictionary) -> void:
-	for s_key in ["set", "denoise_set_0", "denoise_set_1"]:
+	for s_key in ["set", "denoise_set_0", "denoise_set_1", "filter_set"]:
 		var u: RID = entry.get(s_key, RID())
 		if u.is_valid() and rd.uniform_set_is_valid(u):
 			rd.free_rid(u)
 		entry[s_key] = RID()
-	for t_key in ["accum_rid", "gbuffer_rid", "denoise_temp_rid"]:
+	for t_key in ["accum_rid", "gbuffer_rid", "denoise_temp_rid", "history_rid"]:
 		var t: RID = entry.get(t_key, RID())
 		if t.is_valid() and rd.texture_is_valid(t):
 			rd.free_rid(t)
@@ -2444,6 +2610,39 @@ func _update_light_grid(sorted_lights: Array, n_dir: int, cam: Vector3) -> void:
 		rd.buffer_update(light_grid_ssbo, 0, bytes.size(), bytes)
 		_prev_grid_bytes = bytes
 	_light_grid_params = Vector4(ox, oz, cell, float(LIGHT_GRID_DIM))
+
+
+## Hybrid mode's two filter passes (x then y); the second multiplies the colour.
+func _run_hybrid_filter(state: Dictionary, color_image: RID, blend: float, wg_x: int, wg_y: int) -> void:
+	var f_set: RID = state.get("filter_set", RID())
+	if not f_set.is_valid() or not rd.uniform_set_is_valid(f_set) or state.get("filter_color", RID()) != color_image:
+		var us: Array[RDUniform] = []
+		var rids := [state["accum_rid"], state["gbuffer_rid"], state["denoise_temp_rid"], color_image]
+		for b in 4:
+			var u := RDUniform.new()
+			u.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
+			u.binding = b
+			u.add_id(rids[b])
+			us.append(u)
+		if f_set.is_valid() and rd.uniform_set_is_valid(f_set):
+			rd.free_rid(f_set)
+		f_set = rd.uniform_set_create(us, hybrid_filter_shader, 0)
+		state["filter_set"] = f_set
+		state["filter_color"] = color_image
+	var pc := PackedByteArray()
+	pc.resize(32)
+	pc.encode_float(8, blend)
+	pc.encode_s32(16, 1 if debug_mode == DebugMode.HYBRID_LIGHT_RATIO else 0)
+	for pass_i in 2:
+		pc.encode_s32(0, 1 if pass_i == 0 else 0)
+		pc.encode_s32(4, 0 if pass_i == 0 else 1)
+		pc.encode_s32(12, pass_i)
+		var c_list := rd.compute_list_begin()
+		rd.compute_list_bind_compute_pipeline(c_list, hybrid_filter_pipeline)
+		rd.compute_list_bind_uniform_set(c_list, f_set, 0)
+		rd.compute_list_set_push_constant(c_list, pc, pc.size())
+		rd.compute_list_dispatch(c_list, wg_x, wg_y, 1)
+		rd.compute_list_end()
 
 
 ## The camera position for this frame (light culling).
@@ -2687,7 +2886,8 @@ func _get_or_create_view_state(color_image: RID, size: Vector2i, hybrid_rids: Ar
 		var gb_rid: RID = state.get("gbuffer_rid", RID())
 		var dt_rid: RID = state.get("denoise_temp_rid", RID())
 		var schema_ok: bool = (
-			int(state.get("gbuf_ver", 0)) == 2
+			int(state.get("gbuf_ver", 0)) == 3
+			and state.has("history_rid")
 			and state.has("accum_rid")
 			and state.has("gbuffer_rid")
 			and state.has("denoise_temp_rid")
@@ -2705,7 +2905,9 @@ func _get_or_create_view_state(color_image: RID, size: Vector2i, hybrid_rids: Ar
 			state["accum_rid"] = _create_storage_tex(size, RenderingDevice.DATA_FORMAT_R32G32B32A32_SFLOAT)
 			state["gbuffer_rid"] = _create_storage_tex(size, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT)
 			state["denoise_temp_rid"] = _create_storage_tex(size, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT)
-			state["gbuf_ver"] = 2
+			state["history_rid"] = _create_storage_tex(size, RenderingDevice.DATA_FORMAT_R32G32B32A32_SFLOAT)
+			state["filter_set"] = RID()
+			state["gbuf_ver"] = 3
 			state["set"] = RID()
 			state["denoise_set_0"] = RID()
 			state["denoise_set_1"] = RID()
@@ -2717,7 +2919,9 @@ func _get_or_create_view_state(color_image: RID, size: Vector2i, hybrid_rids: Ar
 			"accum_rid": _create_storage_tex(size, RenderingDevice.DATA_FORMAT_R32G32B32A32_SFLOAT),
 			"gbuffer_rid": _create_storage_tex(size, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT),
 			"denoise_temp_rid": _create_storage_tex(size, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT),
-			"gbuf_ver": 2,
+			"history_rid": _create_storage_tex(size, RenderingDevice.DATA_FORMAT_R32G32B32A32_SFLOAT),
+			"filter_set": RID(),
+			"gbuf_ver": 3,
 			"set": RID(),
 			"denoise_set_0": RID(),
 			"denoise_set_1": RID(),
@@ -2802,8 +3006,13 @@ func _get_or_create_view_state(color_image: RID, size: Vector2i, hybrid_rids: Ar
 		u_grid.binding = 13
 		u_grid.add_id(light_grid_ssbo)
 
+		var u_hist := RDUniform.new()
+		u_hist.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
+		u_hist.binding = 14
+		u_hist.add_id(state["history_rid"])
+
 		state["set"] = rd.uniform_set_create(
-			[u_image, u_tlas, u_params, u_instances, u_vertices, u_indices, u_lights, u_textures, u_accum, u_gbuf, u_grid] + hybrid_uniforms,
+			[u_image, u_tlas, u_params, u_instances, u_vertices, u_indices, u_lights, u_textures, u_accum, u_gbuf, u_grid, u_hist] + hybrid_uniforms,
 			shader,
 			0
 		)
