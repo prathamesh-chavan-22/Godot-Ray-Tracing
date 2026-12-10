@@ -49,6 +49,12 @@ const SCRIPT_SCHEMA_VERSION := 6
 ## Hybrid mode: edge-aware smoothing of the lighting factor while it's still noisy
 ## (fades out as a still image converges). 0 = off.
 @export_range(0.0, 1.0) var hybrid_filter_strength: float = 1.0
+## Hybrid mode: one bounce of ray traced indirect light instead of Godot's flat ambient
+## (sky light where it's visible, colour bleeding from nearby surfaces, darker corners).
+## 0 = off, 1 = full. One extra ray per pixel.
+@export_range(0.0, 1.0) var hybrid_gi_strength: float = 0.0
+## Hybrid GI: how far the indirect rays look for surfaces (metres); beyond, the sky.
+@export_range(0.5, 200.0) var hybrid_gi_distance: float = 30.0
 @export_range(0.0, 1.0) var ambient_strength: float = 0.12
 @export_range(0.0, 1.0) var shadow_reflection_dampening: float = 0.35
 @export var sync_world_environment: bool = true
@@ -133,6 +139,8 @@ layout(set = 0, binding = 2, std140) uniform SceneParams {
 	                          // y = 1 if the hybrid filter pass applies the factor, z = interleave on
 	mat4 prev_view_proj;      // last frame's world -> clip (hybrid reprojection)
 	vec4 prev_cam;            // xyz = last frame's camera position, w = 1 if the history is usable
+	mat4 view_proj;           // this frame's world -> clip (hybrid GI: find bounce hits on screen)
+	vec4 gi_params;           // x = hybrid GI strength (0 = off), y = GI ray length
 } params;
 
 // Hybrid mode: Godot's own buffers for this view (1x1 placeholders when off).
@@ -177,6 +185,8 @@ layout(set = 0, binding = 8, rgba32f) uniform image2D accum_image;
 layout(set = 0, binding = 9, rgba16f) uniform writeonly image2D gbuffer_image;
 // Hybrid: last frame's factor (rgb) and camera distance (a), for reprojection.
 layout(set = 0, binding = 14, rgba32f) uniform readonly image2D history_image;
+// Hybrid GI: Godot's colour as it was before this pass (bounce light from the screen).
+layout(set = 0, binding = 15, rgba16f) uniform readonly image2D scene_color_image;
 
 uint pcg_hash(uint v) {
 	uint state = v * 747796405u + 2891336453u;
@@ -444,6 +454,45 @@ vec3 hybrid_visibility(vec3 origin, vec3 N, vec3 L, float cone, float max_dist, 
 	return trace_shadow_transmittance(origin, dir, max_dist);
 }
 
+// Hybrid GI: the ambient light Godot assumed, from direction `dir` (sky or flat).
+vec3 hybrid_ambient_from(vec3 dir) {
+	return params.hybrid_ambient.w > 0.0 ? eval_sky(dir) * params.hybrid_ambient.w : params.hybrid_ambient.rgb;
+}
+
+// Hybrid GI: light arriving at P along one cosine-distributed ray. A ray that escapes
+// brings the ambient (sky) light; one that hits a surface on screen brings that
+// surface's colour from Godot's image (one bounce, with its textures and lights);
+// off screen, an estimate from its material and the directional lights.
+vec3 hybrid_indirect(vec3 P, vec3 N, float cam_dist, ivec2 img_size, int n_dir, inout uint rng) {
+	vec3 dir = sample_cosine_hemisphere(N, rng);
+	vec3 origin = P + N * (0.004 + cam_dist * 0.0004);
+	payload.hit = false;
+	traceRayEXT(tlas, gl_RayFlagsOpaqueEXT, 0xFF, 0, 0, 0, origin, 0.001, dir, params.gi_params.y, 0);
+	if (!payload.hit) {
+		return hybrid_ambient_from(dir);
+	}
+	vec3 hp = payload.position;
+	vec4 c = params.view_proj * vec4(hp, 1.0);
+	if (c.w > 0.0) {
+		vec2 ndc = c.xy / c.w;
+		if (all(greaterThan(ndc, vec2(-1.0))) && all(lessThan(ndc, vec2(1.0)))) {
+			ivec2 q = ivec2((ndc * 0.5 + 0.5) * vec2(img_size));
+			vec4 seen = hybrid_world_position(q, img_size);
+			float d_hit = distance(hp, params.cam_to_world[3].xyz);
+			if (seen.w > 0.0 && abs(distance(seen.xyz, params.cam_to_world[3].xyz) - d_hit) < 0.05 + 0.02 * d_hit) {
+				return imageLoad(scene_color_image, q).rgb;  // the surface as Godot lit it
+			}
+		}
+	}
+	vec3 hn = payload.normal;
+	vec3 e = hybrid_ambient_from(hn);
+	for (int li = 0; li < n_dir; li++) {
+		LightData light = lights.items[li];
+		e += light.color_energy.rgb * light.color_energy.w * max(dot(hn, normalize(-light.pos_type.xyz)), 0.0);
+	}
+	return payload.albedo * e;
+}
+
 // Hybrid mode: how much of the light Godot put on this pixel actually reaches it,
 // per colour channel: (ambient + sum of V_i * L_i) / (ambient + sum of L_i), with V_i
 // a light's ray traced visibility. Lights that keep raster shadows count as V = 1.
@@ -455,10 +504,16 @@ vec3 hybrid_visibility(vec3 origin, vec3 N, vec3 L, float cone, float max_dist, 
 // lamps reach the pixel. light_samples = 0 traces every light (exact, slower).
 #define HYBRID_MAX_PICKS 4
 vec3 hybrid_light_ratio(vec3 P, vec3 N, float cam_dist, int light_count, float soft_radius,
-		int light_samples, inout uint rng) {
-	vec3 ambient = params.hybrid_ambient.w > 0.0 ? eval_sky(N) * params.hybrid_ambient.w : params.hybrid_ambient.rgb;
+		int light_samples, ivec2 img_size, inout uint rng) {
+	vec3 ambient = hybrid_ambient_from(N);
 	vec3 total = ambient;
 	vec3 lit = ambient;
+	if (params.gi_params.x > 0.0) {
+		// GI: the flat ambient Godot assumed becomes the ray traced indirect light
+		// (sky where it's visible, bounce light from surfaces, dark where blocked).
+		vec3 indirect = hybrid_indirect(P, N, cam_dist, img_size, int(params.light_grid2.x + 0.5), rng);
+		lit = mix(ambient, indirect, params.gi_params.x);
+	}
 	vec3 origin = P + N * (0.004 + cam_dist * 0.0004);
 	vec3 L;
 	float max_dist;
@@ -589,7 +644,7 @@ void main() {
 				uint rng = pcg_hash(uint(pixel.x) * 1973u + uint(pixel.y) * 9277u
 						+ uint(max(sample_count, 1) * 8 + s) * 26699u + uint(params.env_params.w) * 7919u + 911u);
 				ratio += hybrid_light_ratio(wp.xyz, N, cam_dist, int(params.env_params.x + 0.5),
-						use_accum ? params.accum_params.z : 0.0, (int(params.accum_params.w + 0.5) >> 7) & 15, rng);
+						use_accum ? params.accum_params.z : 0.0, (int(params.accum_params.w + 0.5) >> 7) & 15, img_size, rng);
 			}
 			ratio /= float(h_spf);
 			if (use_accum) {
@@ -1064,6 +1119,20 @@ void main() {
 }
 """
 
+## Hybrid GI: copies Godot's colour (which can't be texture_copy'd) to a texture of ours.
+const COPY_COMPUTE_SOURCE := """
+#version 460
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(set = 0, binding = 0, rgba16f) uniform readonly image2D src_image;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D dst_image;
+void main() {
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	if (all(lessThan(p, imageSize(src_image)))) {
+		imageStore(dst_image, p, imageLoad(src_image, p));
+	}
+}
+"""
+
 ## Hybrid mode's filter: an edge-aware (depth, normal, value) separable blur of the
 ## lighting factor. Pass 0 (x axis): accum -> temp. Pass 1 (y axis): temp -> it
 ## multiplies Godot's colour by the result.
@@ -1223,6 +1292,8 @@ var sbt_range: int = 0
 var denoise_shader: RID
 var hybrid_filter_shader: RID
 var hybrid_filter_pipeline: RID
+var copy_shader: RID
+var copy_pipeline: RID
 var denoise_pipeline: RID
 
 var params_ubo: RID
@@ -1298,11 +1369,11 @@ func _notification(what: int) -> void:
 		var uniform_sets_to_free: Array[RID] = []
 		var textures_to_free: Array[RID] = []
 		for entry in _view_states.values():
-			for s_key in ["set", "denoise_set_0", "denoise_set_1", "filter_set"]:
+			for s_key in ["set", "denoise_set_0", "denoise_set_1", "filter_set", "copy_set"]:
 				var u: RID = entry.get(s_key, RID())
 				if u.is_valid():
 					uniform_sets_to_free.append(u)
-			for t_key in ["accum_rid", "gbuffer_rid", "denoise_temp_rid", "history_rid"]:
+			for t_key in ["accum_rid", "gbuffer_rid", "denoise_temp_rid", "history_rid", "scene_rid"]:
 				var t: RID = entry.get(t_key, RID())
 				if t.is_valid():
 					textures_to_free.append(t)
@@ -1403,6 +1474,12 @@ func _free_all_rt_resources_on_render_thread() -> void:
 	if hybrid_filter_shader.is_valid():
 		rd.free_rid(hybrid_filter_shader)
 		hybrid_filter_shader = RID()
+	if copy_pipeline.is_valid():
+		rd.free_rid(copy_pipeline)
+		copy_pipeline = RID()
+	if copy_shader.is_valid():
+		rd.free_rid(copy_shader)
+		copy_shader = RID()
 	if raytracing_pipeline.is_valid():
 		rd.free_rid(raytracing_pipeline)
 		raytracing_pipeline = RID()
@@ -1514,8 +1591,20 @@ func _initialize_rt() -> void:
 	hybrid_filter_shader = rd.shader_create_from_spirv(f_spirv)
 	hybrid_filter_pipeline = rd.compute_pipeline_create(hybrid_filter_shader)
 
+	var c_src := RDShaderSource.new()
+	c_src.language = RenderingDevice.SHADER_LANGUAGE_GLSL
+	c_src.source_compute = COPY_COMPUTE_SOURCE
+	var c_spirv := rd.shader_compile_spirv_from_source(c_src)
+	var c_err := c_spirv.get_stage_compile_error(RenderingDevice.SHADER_STAGE_COMPUTE)
+	if not c_err.is_empty():
+		push_error("RayTracingCompositorEffect: copy shader failed to compile:\n%s" % c_err)
+		rt_supported = false
+		return
+	copy_shader = rd.shader_create_from_spirv(c_spirv)
+	copy_pipeline = rd.compute_pipeline_create(copy_shader)
+
 	var empty_ubo := PackedByteArray()
-	empty_ubo.resize(304)
+	empty_ubo.resize(384)
 	params_ubo = rd.uniform_buffer_create(empty_ubo.size(), empty_ubo)
 
 	var samp_state := RDSamplerState.new()
@@ -2453,12 +2542,18 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 		for col in [prev_vp.x, prev_vp.y, prev_vp.z, prev_vp.w]:
 			ubo_data.append_array([col.x, col.y, col.z, col.w])
 		ubo_data.append_array([prev_cam_pos.x, prev_cam_pos.y, prev_cam_pos.z, 1.0 if history_ok else 0.0])
+		var cur_vp: Projection = proj * Projection(cam_tr.affine_inverse())
+		for col in [cur_vp.x, cur_vp.y, cur_vp.z, cur_vp.w]:
+			ubo_data.append_array([col.x, col.y, col.z, col.w])
+		ubo_data.append_array([hybrid_gi_strength if hybrid_on else 0.0, hybrid_gi_distance, 0.0, 0.0])
 		var ubo_bytes := ubo_data.to_byte_array()
 		rd.buffer_update(params_ubo, 0, ubo_bytes.size(), ubo_bytes)
 		_frame_index = (_frame_index + 1) % 65536
 
 		if view == 0:
 			rd.capture_timestamp("rt_effect_begin")
+		if hybrid_on and hybrid_gi_strength > 0.0:
+			_copy_color(state, color_image, wg_x, wg_y)
 		var ray_list := rd.raytracing_list_begin()
 		rd.raytracing_list_bind_raytracing_pipeline(ray_list, raytracing_pipeline)
 		rd.raytracing_list_bind_uniform_set(ray_list, uniform_set, 0)
@@ -2526,12 +2621,12 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 
 
 func _free_state_resources(entry: Dictionary) -> void:
-	for s_key in ["set", "denoise_set_0", "denoise_set_1", "filter_set"]:
+	for s_key in ["set", "denoise_set_0", "denoise_set_1", "filter_set", "copy_set"]:
 		var u: RID = entry.get(s_key, RID())
 		if u.is_valid() and rd.uniform_set_is_valid(u):
 			rd.free_rid(u)
 		entry[s_key] = RID()
-	for t_key in ["accum_rid", "gbuffer_rid", "denoise_temp_rid", "history_rid"]:
+	for t_key in ["accum_rid", "gbuffer_rid", "denoise_temp_rid", "history_rid", "scene_rid"]:
 		var t: RID = entry.get(t_key, RID())
 		if t.is_valid() and rd.texture_is_valid(t):
 			rd.free_rid(t)
@@ -2610,6 +2705,30 @@ func _update_light_grid(sorted_lights: Array, n_dir: int, cam: Vector3) -> void:
 		rd.buffer_update(light_grid_ssbo, 0, bytes.size(), bytes)
 		_prev_grid_bytes = bytes
 	_light_grid_params = Vector4(ox, oz, cell, float(LIGHT_GRID_DIM))
+
+
+## Hybrid GI: Godot's colour -> state's scene texture, before the trace changes it.
+func _copy_color(state: Dictionary, color_image: RID, wg_x: int, wg_y: int) -> void:
+	var c_set: RID = state.get("copy_set", RID())
+	if not c_set.is_valid() or not rd.uniform_set_is_valid(c_set) or state.get("copy_color", RID()) != color_image:
+		var a := RDUniform.new()
+		a.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
+		a.binding = 0
+		a.add_id(color_image)
+		var b := RDUniform.new()
+		b.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
+		b.binding = 1
+		b.add_id(state["scene_rid"])
+		if c_set.is_valid() and rd.uniform_set_is_valid(c_set):
+			rd.free_rid(c_set)
+		c_set = rd.uniform_set_create([a, b], copy_shader, 0)
+		state["copy_set"] = c_set
+		state["copy_color"] = color_image
+	var c_list := rd.compute_list_begin()
+	rd.compute_list_bind_compute_pipeline(c_list, copy_pipeline)
+	rd.compute_list_bind_uniform_set(c_list, c_set, 0)
+	rd.compute_list_dispatch(c_list, wg_x, wg_y, 1)
+	rd.compute_list_end()
 
 
 ## Hybrid mode's two filter passes (x then y); the second multiplies the colour.
@@ -2886,8 +3005,9 @@ func _get_or_create_view_state(color_image: RID, size: Vector2i, hybrid_rids: Ar
 		var gb_rid: RID = state.get("gbuffer_rid", RID())
 		var dt_rid: RID = state.get("denoise_temp_rid", RID())
 		var schema_ok: bool = (
-			int(state.get("gbuf_ver", 0)) == 3
+			int(state.get("gbuf_ver", 0)) == 4
 			and state.has("history_rid")
+			and state.has("scene_rid")
 			and state.has("accum_rid")
 			and state.has("gbuffer_rid")
 			and state.has("denoise_temp_rid")
@@ -2906,8 +3026,9 @@ func _get_or_create_view_state(color_image: RID, size: Vector2i, hybrid_rids: Ar
 			state["gbuffer_rid"] = _create_storage_tex(size, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT)
 			state["denoise_temp_rid"] = _create_storage_tex(size, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT)
 			state["history_rid"] = _create_storage_tex(size, RenderingDevice.DATA_FORMAT_R32G32B32A32_SFLOAT)
+			state["scene_rid"] = _create_storage_tex(size, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT)
 			state["filter_set"] = RID()
-			state["gbuf_ver"] = 3
+			state["gbuf_ver"] = 4
 			state["set"] = RID()
 			state["denoise_set_0"] = RID()
 			state["denoise_set_1"] = RID()
@@ -2920,8 +3041,9 @@ func _get_or_create_view_state(color_image: RID, size: Vector2i, hybrid_rids: Ar
 			"gbuffer_rid": _create_storage_tex(size, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT),
 			"denoise_temp_rid": _create_storage_tex(size, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT),
 			"history_rid": _create_storage_tex(size, RenderingDevice.DATA_FORMAT_R32G32B32A32_SFLOAT),
+			"scene_rid": _create_storage_tex(size, RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT),
 			"filter_set": RID(),
-			"gbuf_ver": 3,
+			"gbuf_ver": 4,
 			"set": RID(),
 			"denoise_set_0": RID(),
 			"denoise_set_1": RID(),
@@ -3011,8 +3133,13 @@ func _get_or_create_view_state(color_image: RID, size: Vector2i, hybrid_rids: Ar
 		u_hist.binding = 14
 		u_hist.add_id(state["history_rid"])
 
+		var u_scene := RDUniform.new()
+		u_scene.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
+		u_scene.binding = 15
+		u_scene.add_id(state["scene_rid"])
+
 		state["set"] = rd.uniform_set_create(
-			[u_image, u_tlas, u_params, u_instances, u_vertices, u_indices, u_lights, u_textures, u_accum, u_gbuf, u_grid, u_hist] + hybrid_uniforms,
+			[u_image, u_tlas, u_params, u_instances, u_vertices, u_indices, u_lights, u_textures, u_accum, u_gbuf, u_grid, u_hist, u_scene] + hybrid_uniforms,
 			shader,
 			0
 		)
