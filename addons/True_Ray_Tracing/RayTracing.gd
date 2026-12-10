@@ -8,15 +8,29 @@ enum DebugMode {
 	ALBEDO = 2,
 	DIRECT_SHADOWS_ONLY = 3,
 	REFLECTIONS_ONLY = 4,
+	# Hybrid mode checks (need hybrid_mode on): what Godot's own buffers say.
+	HYBRID_POSITION = 5,        ## world position rebuilt from the depth buffer, as a 1 m grid
+	HYBRID_NORMAL = 6,          ## Godot's normal buffer, in world space
+	HYBRID_VELOCITY = 7,        ## Godot's motion vectors
+	HYBRID_POSITION_ERROR = 8,  ## |depth-rebuilt position - traced hit|: 1.0 = 10 cm
+	HYBRID_NORMAL_ERROR = 9,    ## angle between Godot's normal and the traced one: 1.0 = 45 degrees
 }
 
 const TEX_ARRAY_SIZE := 512
-const SCRIPT_SCHEMA_VERSION := 4
+const SCRIPT_SCHEMA_VERSION := 5
 
 @export_group("Ray Tracing")
 @export var render_in_editor: bool = true
 @export var debug_mode: DebugMode = DebugMode.FULL_RAYTRACED
 @export_range(0, 12) var max_reflection_bounces: int = 6
+## Hybrid mode (work in progress): read the visible surfaces from Godot's own depth
+## and normal buffers instead of tracing camera rays, so later passes can add ray
+## traced light on top of any material. For now it only feeds the HYBRID_* debug views.
+@export var hybrid_mode: bool = false:
+	set(v):
+		hybrid_mode = v
+		needs_normal_roughness = v
+		needs_motion_vectors = v
 @export_range(0.0, 1.0) var ambient_strength: float = 0.12
 @export_range(0.0, 1.0) var shadow_reflection_dampening: float = 0.35
 @export var sync_world_environment: bool = true
@@ -82,7 +96,37 @@ layout(set = 0, binding = 2, std140) uniform SceneParams {
 	vec4 sky_ground_gi;       // xyz = sky ground, w = gi_intensity
 	vec4 env_params;          // x = light_count, y = debug_mode, z = shadow_refl_damp, w = frame index (noise seed)
 	vec4 accum_params;        // x = sample_count, y = max_samples, z = soft_shadow_radius, w = packed flags
+	vec4 hybrid_params;       // x = P[2][2], y = P[3][2] (view projection), z = hybrid on, w = 0
 } params;
+
+// Hybrid mode: Godot's own buffers for this view (1x1 placeholders when off).
+layout(set = 0, binding = 10) uniform sampler2D depth_tex;
+layout(set = 0, binding = 11) uniform sampler2D normal_roughness_tex;
+layout(set = 0, binding = 12) uniform sampler2D velocity_tex;
+
+// World position of the surface Godot drew at `pixel`, from its (reversed-Z) depth.
+// w = 0 where nothing was drawn (sky).
+vec4 hybrid_world_position(ivec2 pixel, ivec2 img_size) {
+	float depth = texelFetch(depth_tex, pixel, 0).r;
+	if (depth <= 0.0) {
+		return vec4(0.0);
+	}
+	vec2 ndc = (vec2(pixel) + 0.5) / vec2(img_size) * 2.0 - 1.0;
+	float ndc_z = depth;  // the view projection Godot hands us already maps to this reversed 0..1 depth
+	float view_z = -params.hybrid_params.y / (ndc_z + params.hybrid_params.x);
+	vec3 view_pos = vec3(
+		(ndc.x + params.proj_params.z) / params.proj_params.x * -view_z,
+		(ndc.y + params.proj_params.w) / params.proj_params.y * -view_z,
+		view_z
+	);
+	return vec4((params.cam_to_world * vec4(view_pos, 1.0)).xyz, 1.0);
+}
+
+// World normal from Godot's normal-roughness buffer (view space, packed 0..1).
+vec3 hybrid_world_normal(ivec2 pixel) {
+	vec3 n_view = normalize(texelFetch(normal_roughness_tex, pixel, 0).xyz * 2.0 - 1.0);
+	return normalize(mat3(params.cam_to_world) * n_view);
+}
 
 layout(set = 0, binding = 6, std430) readonly buffer LightBuffer {
 	LightData items[];
@@ -339,8 +383,26 @@ void main() {
 		max_bounces = 0;
 		use_gi = false;
 	}
-	if (debug_mode == 1 || debug_mode == 2) {
+	if (debug_mode == 1 || debug_mode == 2 || debug_mode >= 5) {
 		spf = 1;
+	}
+	// Hybrid views that need no ray at all.
+	if (debug_mode == 5 || debug_mode == 6 || debug_mode == 7) {
+		vec4 wp = hybrid_world_position(pixel, img_size);
+		vec3 col = vec3(0.0);
+		if (wp.w > 0.0) {
+			if (debug_mode == 5) {
+				vec3 g = abs(fract(wp.xyz + 0.5) - 0.5);  // distance to the nearest metre line
+				float line = 1.0 - smoothstep(0.0, 0.03, min(g.x, min(g.y, g.z)));
+				col = mix(fract(wp.xyz * 0.25), vec3(1.0), line);
+			} else if (debug_mode == 6) {
+				col = hybrid_world_normal(pixel) * 0.5 + 0.5;
+			} else {
+				col = vec3(abs(texelFetch(velocity_tex, pixel, 0).xy) * 50.0, 0.0);
+			}
+		}
+		imageStore(color_image, pixel, vec4(col, 1.0));
+		return;
 	}
 	if (debug_mode == 4) {
 		use_gi = false;
@@ -358,7 +420,7 @@ void main() {
 			+ 911u                                 // froze while accumulation kept restarting (camera moving)
 		);
 
-		vec2 jitter = use_accum ? vec2(rand01(rng) - 0.5, rand01(rng) - 0.5) : vec2(0.0);
+		vec2 jitter = use_accum && debug_mode < 5 ? vec2(rand01(rng) - 0.5, rand01(rng) - 0.5) : vec2(0.0);
 		vec2 in_uv = (vec2(pixel) + vec2(0.5) + jitter) / vec2(img_size);
 		vec2 ndc = in_uv * 2.0 - 1.0;
 
@@ -393,7 +455,7 @@ void main() {
 			);
 
 			if (!payload.hit) {
-				if (debug_mode == 1 || debug_mode == 2) {
+				if (debug_mode == 1 || debug_mode == 2 || debug_mode >= 5) {
 					sample_col = vec3(0.0);
 				} else if (debug_mode == 4 && i == 0) {
 					sample_col = vec3(0.0);
@@ -419,6 +481,17 @@ void main() {
 
 			if (debug_mode == 1) {
 				sample_col = payload.normal * 0.5 + 0.5;
+				break;
+			}
+			if (debug_mode == 8) {
+				vec4 wp = hybrid_world_position(pixel, img_size);
+				sample_col = wp.w > 0.0 ? vec3(distance(wp.xyz, payload.position) * 10.0) : vec3(1.0, 0.0, 1.0);
+				break;
+			}
+			if (debug_mode == 9) {
+				vec3 tn = dot(payload.normal, ray_dir) > 0.0 ? -payload.normal : payload.normal;  // toward the camera, like Godot's
+				float a = degrees(acos(clamp(dot(hybrid_world_normal(pixel), tn), -1.0, 1.0)));
+				sample_col = vec3(a / 45.0);
 				break;
 			}
 			if (debug_mode == 2) {
@@ -822,6 +895,9 @@ var mega_vertices_ssbo: RID
 var mega_indices_ssbo: RID
 var lights_ssbo: RID
 var tex_sampler: RID
+## Hybrid mode: nearest sampler for Godot's buffers, and a 1x1 stand-in when they're absent.
+var point_sampler: RID
+var hybrid_dummy_tex: RID
 var albedo_tex_array: RID
 var tlas: RID
 var _tlas_capacity: int = 0
@@ -942,6 +1018,13 @@ func _free_all_rt_resources_on_render_thread() -> void:
 	if tex_sampler.is_valid():
 		rd.free_rid(tex_sampler)
 		tex_sampler = RID()
+	if point_sampler.is_valid():
+		rd.free_rid(point_sampler)
+		point_sampler = RID()
+	if hybrid_dummy_tex.is_valid():
+		if rd.texture_is_valid(hybrid_dummy_tex):
+			rd.free_rid(hybrid_dummy_tex)
+		hybrid_dummy_tex = RID()
 	if params_ubo.is_valid():
 		rd.free_rid(params_ubo)
 		params_ubo = RID()
@@ -1054,7 +1137,7 @@ func _initialize_rt() -> void:
 	denoise_pipeline = rd.compute_pipeline_create(denoise_shader)
 
 	var empty_ubo := PackedByteArray()
-	empty_ubo.resize(160)
+	empty_ubo.resize(176)
 	params_ubo = rd.uniform_buffer_create(empty_ubo.size(), empty_ubo)
 
 	var samp_state := RDSamplerState.new()
@@ -1065,6 +1148,19 @@ func _initialize_rt() -> void:
 	samp_state.repeat_v = RenderingDevice.SAMPLER_REPEAT_MODE_REPEAT
 	samp_state.repeat_w = RenderingDevice.SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE
 	tex_sampler = rd.sampler_create(samp_state)
+
+	var point_state := RDSamplerState.new()
+	point_state.mag_filter = RenderingDevice.SAMPLER_FILTER_NEAREST
+	point_state.min_filter = RenderingDevice.SAMPLER_FILTER_NEAREST
+	point_sampler = rd.sampler_create(point_state)
+	var dummy_fmt := RDTextureFormat.new()
+	dummy_fmt.width = 1
+	dummy_fmt.height = 1
+	dummy_fmt.format = RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT
+	dummy_fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_CAN_UPDATE_BIT
+	var dummy_px := PackedByteArray()
+	dummy_px.resize(8)
+	hybrid_dummy_tex = rd.texture_create(dummy_fmt, RDTextureView.new(), [dummy_px])
 
 	var dummy_32 := PackedByteArray()
 	dummy_32.resize(32)
@@ -1876,7 +1972,9 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 			continue
 
 		var proj: Projection = render_scene_data.get_view_projection(view)
-		var state := _get_or_create_view_state(color_image, size)
+		var hybrid_rids := _hybrid_buffers(render_scene_buffers, view)
+		var hybrid_on: bool = hybrid_rids[0] != hybrid_dummy_tex
+		var state := _get_or_create_view_state(color_image, size, hybrid_rids)
 		var uniform_set: RID = state.get("set", RID())
 		if not uniform_set.is_valid():
 			continue
@@ -1912,7 +2010,8 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 			active_horizon.r, active_horizon.g, active_horizon.b, ambient_strength,
 			active_ground.r, active_ground.g, active_ground.b, gi_intensity,
 			float(active_lights.size()), float(debug_mode), shadow_reflection_dampening, float(_frame_index),
-			sample_count_param, float(max_accumulated_samples), soft_shadow_radius, float(quality_flags)
+			sample_count_param, float(max_accumulated_samples), soft_shadow_radius, float(quality_flags),
+			proj.z.z, proj.w.z, 1.0 if hybrid_on else 0.0, 0.0,
 		]).to_byte_array()
 		rd.buffer_update(params_ubo, 0, ubo_data.size(), ubo_data)
 		_frame_index = (_frame_index + 1) % 65536
@@ -1930,6 +2029,7 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 			and curr_sample <= max_accumulated_samples
 			and debug_mode != DebugMode.NORMALS
 			and debug_mode != DebugMode.ALBEDO
+			and debug_mode < DebugMode.HYBRID_POSITION
 		)
 		if should_denoise:
 			var fade_samples := mini(max_accumulated_samples, 48)
@@ -1983,7 +2083,26 @@ func _free_state_resources(entry: Dictionary) -> void:
 		entry[t_key] = RID()
 
 
-func _get_or_create_view_state(color_image: RID, size: Vector2i) -> Dictionary:
+## Hybrid mode: Godot's depth, normal-roughness and motion buffers for `view`, or the
+## 1x1 stand-in for each one that isn't there (hybrid off, or not provided).
+func _hybrid_buffers(buffers: RenderSceneBuffersRD, view: int) -> Array[RID]:
+	var out: Array[RID] = [hybrid_dummy_tex, hybrid_dummy_tex, hybrid_dummy_tex]
+	if not hybrid_mode:
+		return out
+	var depth := buffers.get_depth_layer(view)
+	if depth.is_valid():
+		out[0] = depth
+	if buffers.has_texture("forward_clustered", "normal_roughness"):
+		var nr := buffers.get_texture_slice("forward_clustered", "normal_roughness", view, 0, 1, 1)
+		if nr.is_valid():
+			out[1] = nr
+	var vel := buffers.get_velocity_layer(view)
+	if vel.is_valid():
+		out[2] = vel
+	return out
+
+
+func _get_or_create_view_state(color_image: RID, size: Vector2i, hybrid_rids: Array[RID]) -> Dictionary:
 	var key := color_image.get_id()
 
 	if _view_states.size() > 8:
@@ -2046,6 +2165,12 @@ func _get_or_create_view_state(color_image: RID, size: Vector2i) -> Dictionary:
 		_view_states[key] = state
 
 	var set_rid: RID = state.get("set", RID())
+	if state.get("hybrid_rids", []) != hybrid_rids and set_rid.is_valid():
+		# Godot's buffers changed (hybrid toggled, resized): rebind them.
+		if rd.uniform_set_is_valid(set_rid):
+			rd.free_rid(set_rid)
+		set_rid = RID()
+	state["hybrid_rids"] = hybrid_rids
 	if not (set_rid.is_valid() and rd.uniform_set_is_valid(set_rid)):
 		var u_image := RDUniform.new()
 		u_image.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
@@ -2098,8 +2223,17 @@ func _get_or_create_view_state(color_image: RID, size: Vector2i) -> Dictionary:
 		u_gbuf.binding = 9
 		u_gbuf.add_id(state["gbuffer_rid"])
 
+		var hybrid_uniforms: Array[RDUniform] = []
+		for hi in 3:
+			var u := RDUniform.new()
+			u.uniform_type = RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE
+			u.binding = 10 + hi
+			u.add_id(point_sampler)
+			u.add_id(hybrid_rids[hi])
+			hybrid_uniforms.append(u)
+
 		state["set"] = rd.uniform_set_create(
-			[u_image, u_tlas, u_params, u_instances, u_vertices, u_indices, u_lights, u_textures, u_accum, u_gbuf],
+			[u_image, u_tlas, u_params, u_instances, u_vertices, u_indices, u_lights, u_textures, u_accum, u_gbuf] + hybrid_uniforms,
 			shader,
 			0
 		)
