@@ -34,6 +34,12 @@ const SCRIPT_SCHEMA_VERSION := 5
 		hybrid_mode = v
 		needs_normal_roughness = v
 		needs_motion_vectors = v
+## Hybrid mode: shadow rays per pixel shared by all traced omni/spot lights, each one
+## picked at random by its brightness there (the cost doesn't grow with the number of
+## lamps). 0 = trace every light (exact, slower). Directional lights are always traced.
+@export_range(0, 4) var hybrid_light_samples: int = 1
+## Hybrid mode: at most this many lights per frame (the brightest near the camera).
+@export_range(1, 256) var hybrid_max_lights: int = 64
 @export_range(0.0, 1.0) var ambient_strength: float = 0.12
 @export_range(0.0, 1.0) var shadow_reflection_dampening: float = 0.35
 @export var sync_world_environment: bool = true
@@ -113,12 +119,19 @@ layout(set = 0, binding = 2, std140) uniform SceneParams {
 	vec4 accum_params;        // x = sample_count, y = max_samples, z = soft_shadow_radius, w = packed flags
 	vec4 hybrid_params;       // x = P[2][2], y = P[3][2] (view projection), z = hybrid on, w = raster fallback (bubble on)
 	vec4 hybrid_ambient;      // rgb = flat ambient light, w = sky ambient energy (if > 0: eval_sky(N) * w instead)
+	vec4 light_grid;          // hybrid light grid: x/y = world x/z of its corner, z = cell size, w = cells per side (0 = off)
+	vec4 light_grid2;         // x = number of directional lights (first in the buffer)
 } params;
 
 // Hybrid mode: Godot's own buffers for this view (1x1 placeholders when off).
 layout(set = 0, binding = 10) uniform sampler2D depth_tex;
 layout(set = 0, binding = 11) uniform sampler2D normal_roughness_tex;
 layout(set = 0, binding = 12) uniform sampler2D velocity_tex;
+// Hybrid light grid: per cell, a count then up to LIGHT_GRID_SLOTS light indices.
+#define LIGHT_GRID_SLOTS 15
+layout(set = 0, binding = 13, std430) readonly buffer LightGrid {
+	int cells[];
+} light_grid;
 
 // World position of the surface Godot drew at `pixel`, from its (reversed-Z) depth.
 // w = 0 where nothing was drawn (sky).
@@ -364,65 +377,137 @@ vec3 eval_direct_lighting(
 	return direct;
 }
 
+// Hybrid mode: one light's diffuse irradiance at P as Godot computes it (its omni
+// falloff and spot cone), plus the direction, shadow ray length and soft-shadow cone.
+vec3 hybrid_light_eval(LightData light, vec3 P, vec3 N, float soft_radius,
+		out vec3 L, out float max_dist, out float cone) {
+	L = vec3(0.0, 1.0, 0.0);
+	max_dist = 10000.0;
+	cone = 0.0;
+	float energy = light.color_energy.w;
+	if (energy <= 0.0) {
+		return vec3(0.0);
+	}
+	int l_type = int(light.pos_type.w + 0.5);
+	// params.w: 0 = raster shadows (Godot's), else 1 + the light's size in metres.
+	float size = light.params.w > 0.5 ? light.params.w - 1.0 : 0.0;
+	if (size <= 0.0) {
+		size = soft_radius;
+	}
+	float atten = 1.0;
+	if (l_type == 0) {
+		L = normalize(-light.pos_type.xyz);
+		cone = soft_radius * 0.08;
+	} else {
+		vec3 to_light = light.pos_type.xyz - P;
+		float dist = length(to_light);
+		float range = max(light.dir_range.w, 0.001);
+		if (dist >= range) {
+			return vec3(0.0);
+		}
+		L = to_light / max(dist, 0.0001);
+		max_dist = max(dist - 0.01, 0.001);
+		cone = size > 0.0 ? atan(size / max(dist, 0.05)) : 0.0;
+		float nd = dist / range;
+		nd = max(1.0 - nd * nd * nd * nd, 0.0);
+		atten = nd * nd * pow(max(dist, 0.0001), -max(light.params.x, 0.0));
+		if (l_type == 2) {
+			float spot_cut = light.params.y;
+			float scos = max(dot(-L, normalize(light.dir_range.xyz)), spot_cut);
+			float rim = max(0.0001, (1.0 - scos) / max(1.0 - spot_cut, 0.0001));
+			atten *= 1.0 - pow(rim, max(light.params.z, 0.0001));
+		}
+	}
+	float NdotL = max(dot(N, L), 0.0);
+	return light.color_energy.rgb * energy * atten * NdotL;
+}
+
+vec3 hybrid_visibility(vec3 origin, vec3 N, vec3 L, float cone, float max_dist, inout uint rng) {
+	vec3 dir = sample_cone(L, cone, rng);
+	if (dot(dir, N) <= 0.001) {
+		dir = L;
+	}
+	return trace_shadow_transmittance(origin, dir, max_dist);
+}
+
 // Hybrid mode: how much of the light Godot put on this pixel actually reaches it,
-// per colour channel: (ambient + sum of V_i * L_i) / (ambient + sum of L_i), with
-// L_i the light's diffuse irradiance as Godot computes it (its attenuation and spot
-// cone) and V_i its ray traced visibility. Lights that keep raster shadows count as V = 1.
-vec3 hybrid_light_ratio(vec3 P, vec3 N, float cam_dist, int light_count, float soft_radius, inout uint rng) {
+// per colour channel: (ambient + sum of V_i * L_i) / (ambient + sum of L_i), with V_i
+// a light's ray traced visibility. Lights that keep raster shadows count as V = 1.
+// Directional lights are always traced. Omni/spot lights come from the pixel's cell
+// of the light grid (all lights if it's off or the pixel is outside it); of those
+// that are traced, `light_samples` are picked in one pass in proportion to their
+// brightness here (weighted reservoir sampling) and weighted by 1 / probability, so
+// the result stays unbiased and the cost is one shadow ray per sample however many
+// lamps reach the pixel. light_samples = 0 traces every light (exact, slower).
+#define HYBRID_MAX_PICKS 4
+vec3 hybrid_light_ratio(vec3 P, vec3 N, float cam_dist, int light_count, float soft_radius,
+		int light_samples, inout uint rng) {
 	vec3 ambient = params.hybrid_ambient.w > 0.0 ? eval_sky(N) * params.hybrid_ambient.w : params.hybrid_ambient.rgb;
 	vec3 total = ambient;
 	vec3 lit = ambient;
-	// Push the ray start off the surface by more as precision drops with distance.
 	vec3 origin = P + N * (0.004 + cam_dist * 0.0004);
-	for (int li = 0; li < light_count; li++) {
+	vec3 L;
+	float max_dist;
+	float cone;
+	int n_dir = int(params.light_grid2.x + 0.5);
+	for (int li = 0; li < n_dir; li++) {
 		LightData light = lights.items[li];
-		float energy = light.color_energy.w;
-		if (energy <= 0.0) {
+		vec3 Li = hybrid_light_eval(light, P, N, soft_radius, L, max_dist, cone);
+		if (max(Li.r, max(Li.g, Li.b)) <= 1e-6) {
 			continue;
 		}
-		int l_type = int(light.pos_type.w + 0.5);
-		vec3 L;
-		float max_dist = 10000.0;
-		float atten = 1.0;
-		float cone = 0.0;
-		if (l_type == 0) {
-			L = normalize(-light.pos_type.xyz);
-			cone = soft_radius * 0.08;
-		} else {
-			vec3 to_light = light.pos_type.xyz - P;
-			float dist = length(to_light);
-			float range = max(light.dir_range.w, 0.001);
-			if (dist >= range) {
-				continue;
-			}
-			L = to_light / max(dist, 0.0001);
-			max_dist = max(dist - 0.01, 0.001);
-			cone = soft_radius > 0.0 ? atan(soft_radius / max(dist, 0.05)) : 0.0;
-			// Godot's omni falloff: a smooth window times distance^-attenuation.
-			float nd = dist / range;
-			nd = max(1.0 - nd * nd * nd * nd, 0.0);
-			atten = nd * nd * pow(max(dist, 0.0001), -max(light.params.x, 0.0));
-			if (l_type == 2) {
-				float spot_cut = light.params.y;
-				float scos = max(dot(-L, normalize(light.dir_range.xyz)), spot_cut);
-				float rim = max(0.0001, (1.0 - scos) / max(1.0 - spot_cut, 0.0001));
-				atten *= 1.0 - pow(rim, max(light.params.z, 0.0001));
-			}
-		}
-		float NdotL = max(dot(N, L), 0.0);
-		if (NdotL <= 0.0 || atten <= 1e-5) {
-			continue;
-		}
-		vec3 Li = light.color_energy.rgb * energy * atten * NdotL;
 		total += Li;
-		if (light.params.w > 0.5) {
-			vec3 dir = sample_cone(L, cone, rng);
-			if (dot(dir, N) <= 0.001) {
-				dir = L;
-			}
-			lit += Li * trace_shadow_transmittance(origin, dir, max_dist);
-		} else {
+		lit += light.params.w > 0.5 ? Li * hybrid_visibility(origin, N, L, cone, max_dist, rng) : Li;
+	}
+	// Which omni/spot lights to look at: the pixel's grid cell, or all of them.
+	int cell_base = -1;
+	int count = light_count - n_dir;
+	float dim = params.light_grid.w;
+	if (dim > 0.5) {
+		vec2 c = (P.xz - params.light_grid.xy) / params.light_grid.z;
+		if (all(greaterThanEqual(c, vec2(0.0))) && all(lessThan(c, vec2(dim)))) {
+			cell_base = (int(c.y) * int(dim) + int(c.x)) * (LIGHT_GRID_SLOTS + 1);
+			count = light_grid.cells[cell_base];
+		}
+	}
+	int picks = min(light_samples, HYBRID_MAX_PICKS);
+	float w_sum = 0.0;
+	vec3 pick_Li[HYBRID_MAX_PICKS];
+	vec3 pick_L[HYBRID_MAX_PICKS];
+	vec2 pick_cd[HYBRID_MAX_PICKS];   // cone, max distance
+	float pick_w[HYBRID_MAX_PICKS];
+	for (int k = 0; k < HYBRID_MAX_PICKS; k++) {
+		pick_w[k] = 0.0;
+	}
+	for (int j = 0; j < count; j++) {
+		int li = cell_base >= 0 ? light_grid.cells[cell_base + 1 + j] : n_dir + j;
+		LightData light = lights.items[li];
+		vec3 Li = hybrid_light_eval(light, P, N, soft_radius, L, max_dist, cone);
+		if (max(Li.r, max(Li.g, Li.b)) <= 1e-6) {
+			continue;
+		}
+		total += Li;
+		if (light.params.w <= 0.5) {
 			lit += Li;
+		} else if (picks == 0) {
+			lit += Li * hybrid_visibility(origin, N, L, cone, max_dist, rng);
+		} else {
+			float w = max(luma(Li), 1e-8);
+			w_sum += w;
+			for (int k = 0; k < picks; k++) {
+				if (rand01(rng) * w_sum <= w) {
+					pick_Li[k] = Li;
+					pick_L[k] = L;
+					pick_cd[k] = vec2(cone, max_dist);
+					pick_w[k] = w;
+				}
+			}
+		}
+	}
+	for (int k = 0; k < picks; k++) {
+		if (pick_w[k] > 0.0) {
+			vec3 V = hybrid_visibility(origin, N, pick_L[k], pick_cd[k].x, pick_cd[k].y, rng);
+			lit += pick_Li[k] * V * (w_sum / pick_w[k]) / float(picks);
 		}
 	}
 	return lit / max(total, vec3(1e-5));
@@ -459,7 +544,7 @@ void main() {
 				uint rng = pcg_hash(uint(pixel.x) * 1973u + uint(pixel.y) * 9277u
 						+ uint(max(sample_count, 1) * 8 + s) * 26699u + uint(params.env_params.w) * 7919u + 911u);
 				ratio += hybrid_light_ratio(wp.xyz, N, cam_dist, int(params.env_params.x + 0.5),
-						use_accum ? params.accum_params.z : 0.0, rng);
+						use_accum ? params.accum_params.z : 0.0, (int(params.accum_params.w + 0.5) >> 7) & 15, rng);
 			}
 			ratio /= float(h_spf);
 			if (use_accum) {
@@ -1026,6 +1111,11 @@ var tex_sampler: RID
 ## Hybrid mode: nearest sampler for Godot's buffers, and a 1x1 stand-in when they're absent.
 var point_sampler: RID
 var hybrid_dummy_tex: RID
+const LIGHT_GRID_DIM := 32
+const LIGHT_GRID_SLOTS := 15
+var light_grid_ssbo: RID
+var _light_grid_params := Vector4.ZERO
+var _prev_grid_bytes := PackedByteArray()
 var albedo_tex_array: RID
 var tlas: RID
 var _tlas_capacity: int = 0
@@ -1042,7 +1132,7 @@ var _view_states: Dictionary = {}
 var _frame_index: int = 0
 ## Last frame's costs, for profiling: main-thread scene sync (ms), render-thread
 ## CPU work before the trace (ms), and how many instances went into the TLAS.
-var stats := {"sync_ms": 0.0, "render_cpu_ms": 0.0, "tlas_instances": 0}
+var stats := {"sync_ms": 0.0, "render_cpu_ms": 0.0, "tlas_instances": 0, "gpu_ms": 0.0}
 # The RT bubble's last full scan (main thread).
 var _scan_valid := false
 var _scan_centre := Vector3.ZERO
@@ -1168,6 +1258,10 @@ func _free_all_rt_resources_on_render_thread() -> void:
 		if rd.texture_is_valid(hybrid_dummy_tex):
 			rd.free_rid(hybrid_dummy_tex)
 		hybrid_dummy_tex = RID()
+	if light_grid_ssbo.is_valid():
+		rd.free_rid(light_grid_ssbo)
+		light_grid_ssbo = RID()
+	_prev_grid_bytes = PackedByteArray()
 	if params_ubo.is_valid():
 		rd.free_rid(params_ubo)
 		params_ubo = RID()
@@ -1280,7 +1374,7 @@ func _initialize_rt() -> void:
 	denoise_pipeline = rd.compute_pipeline_create(denoise_shader)
 
 	var empty_ubo := PackedByteArray()
-	empty_ubo.resize(192)
+	empty_ubo.resize(224)
 	params_ubo = rd.uniform_buffer_create(empty_ubo.size(), empty_ubo)
 
 	var samp_state := RDSamplerState.new()
@@ -1304,6 +1398,9 @@ func _initialize_rt() -> void:
 	var dummy_px := PackedByteArray()
 	dummy_px.resize(8)
 	hybrid_dummy_tex = rd.texture_create(dummy_fmt, RDTextureView.new(), [dummy_px])
+	var grid_bytes := PackedByteArray()
+	grid_bytes.resize(LIGHT_GRID_DIM * LIGHT_GRID_DIM * (LIGHT_GRID_SLOTS + 1) * 4)
+	light_grid_ssbo = rd.storage_buffer_create(grid_bytes.size(), grid_bytes)
 
 	var dummy_32 := PackedByteArray()
 	dummy_32.resize(32)
@@ -1887,6 +1984,7 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 
 	if not rt_supported or not raytracing_pipeline.is_valid() or not denoise_pipeline.is_valid():
 		return
+	_read_gpu_timestamps()
 
 	if _mutex == null:
 		_mutex = Mutex.new()
@@ -2055,6 +2153,18 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 			"spot_atten": 1.0,
 		}]
 
+	if hybrid_mode and active_lights.size() > hybrid_max_lights:
+		active_lights = _strongest_lights(active_lights, cam_pos_for_lights(p_render_data), hybrid_max_lights)
+	var n_directional := 0
+	if hybrid_mode:
+		# Directional lights first: the shader always visits them, the rest by grid cell.
+		var dirs: Array[Dictionary] = []
+		var others: Array[Dictionary] = []
+		for l: Dictionary in active_lights:
+			(dirs if int(l["type"]) == 0 else others).append(l)
+		n_directional = dirs.size()
+		active_lights = dirs + others
+		_update_light_grid(active_lights, n_directional, cam_pos_for_lights(p_render_data))
 	_ensure_light_capacity(active_lights.size())
 	var light_floats := PackedFloat32Array()
 	light_floats.resize(active_lights.size() * 16)
@@ -2082,7 +2192,8 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 		light_floats[base + 12] = float(l["attenuation"])
 		light_floats[base + 13] = float(l["spot_cos"])
 		light_floats[base + 14] = float(l["spot_atten"])
-		light_floats[base + 15] = 1.0 if l.get("rt_shadow", false) else 0.0
+		# 0 = Godot keeps this light's raster shadow; else ray traced, 1 + its size.
+		light_floats[base + 15] = (1.0 + float(l.get("size", 0.0))) if l.get("rt_shadow", false) else 0.0
 
 	var light_bytes := light_floats.to_byte_array()
 	if light_bytes != _prev_light_bytes:
@@ -2108,6 +2219,7 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 		| (2 if frosted_glass else 0)
 		| (4 if global_illumination else 0)
 		| (clampi(samples_per_frame, 1, 8) << 3)
+		| (clampi(hybrid_light_samples, 0, 15) << 7)
 	)
 	var params_sig: Array = [
 		debug_mode,
@@ -2181,10 +2293,14 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 			sample_count_param, float(max_accumulated_samples), soft_shadow_radius, float(quality_flags),
 			proj.z.z, proj.w.z, 1.0 if hybrid_on else 0.0, 1.0 if raster_fallback else 0.0,
 			hybrid_amb.r, hybrid_amb.g, hybrid_amb.b, hybrid_amb_sky,
+			_light_grid_params.x, _light_grid_params.y, _light_grid_params.z, _light_grid_params.w,
+			float(n_directional), 0.0, 0.0, 0.0,
 		]).to_byte_array()
 		rd.buffer_update(params_ubo, 0, ubo_data.size(), ubo_data)
 		_frame_index = (_frame_index + 1) % 65536
 
+		if view == 0:
+			rd.capture_timestamp("rt_effect_begin")
 		var ray_list := rd.raytracing_list_begin()
 		rd.raytracing_list_bind_raytracing_pipeline(ray_list, raytracing_pipeline)
 		rd.raytracing_list_bind_uniform_set(ray_list, uniform_set, 0)
@@ -2232,6 +2348,9 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 					rd.compute_list_dispatch(c_list, wg_x, wg_y, 1)
 					rd.compute_list_end()
 
+	if view_count > 0:
+		rd.capture_timestamp("rt_effect_end")
+
 	_mutex.lock()
 	_editor_needs_more_samples = any_needs_more
 	if any_needs_more and Engine.is_editor_hint() and editor_auto_converge and not _sync_queued:
@@ -2251,6 +2370,103 @@ func _free_state_resources(entry: Dictionary) -> void:
 		if t.is_valid() and rd.texture_is_valid(t):
 			rd.free_rid(t)
 		entry[t_key] = RID()
+
+
+## GPU time of last frame's trace + denoise passes, from the timestamps captured
+## around them (Godot exposes the previous frame's timestamps).
+func _read_gpu_timestamps() -> void:
+	var begin := -1
+	var end := -1
+	for i in rd.get_captured_timestamps_count():
+		var n := rd.get_captured_timestamp_name(i)
+		if n == "rt_effect_begin":
+			begin = i
+		elif n == "rt_effect_end":
+			end = i
+	if begin >= 0 and end > begin:
+		stats["gpu_ms"] = float(rd.get_captured_timestamp_gpu_time(end) - rd.get_captured_timestamp_gpu_time(begin)) / 1000000.0
+
+
+## Hybrid mode's light grid: LIGHT_GRID_DIM^2 cells on the XZ plane around the
+## camera (covering the RT bubble, or 2x the largest light range), each listing the
+## omni/spot lights whose range reaches it. If more than LIGHT_GRID_SLOTS lights reach
+## a cell, the brightest ones there are kept (a warning is printed once).
+var _grid_overflow_warned := false
+func _update_light_grid(sorted_lights: Array, n_dir: int, cam: Vector3) -> void:
+	if sorted_lights.size() - n_dir <= 0:
+		_light_grid_params = Vector4.ZERO
+		return
+	var half := rt_radius
+	if half <= 0.0:
+		for i in range(n_dir, sorted_lights.size()):
+			half = maxf(half, float(sorted_lights[i]["range"]) * 4.0)
+		half = clampf(half, 32.0, 512.0)
+	var cell := half * 2.0 / float(LIGHT_GRID_DIM)
+	var ox := floorf((cam.x - half) / cell) * cell  # snapped so cells don't swim
+	var oz := floorf((cam.z - half) / cell) * cell
+	var per_cell: Array = []
+	per_cell.resize(LIGHT_GRID_DIM * LIGHT_GRID_DIM)
+	for i in range(n_dir, sorted_lights.size()):
+		var l: Dictionary = sorted_lights[i]
+		var p: Vector3 = l["pos_or_dir"]
+		var r: float = l["range"]
+		var x0 := clampi(int(floorf((p.x - r - ox) / cell)), 0, LIGHT_GRID_DIM - 1)
+		var x1 := clampi(int(floorf((p.x + r - ox) / cell)), 0, LIGHT_GRID_DIM - 1)
+		var z0 := clampi(int(floorf((p.z - r - oz) / cell)), 0, LIGHT_GRID_DIM - 1)
+		var z1 := clampi(int(floorf((p.z + r - oz) / cell)), 0, LIGHT_GRID_DIM - 1)
+		if p.x + r < ox or p.z + r < oz or p.x - r > ox + half * 2.0 or p.z - r > oz + half * 2.0:
+			continue
+		var bright := float(l["energy"]) * r * r
+		for cz in range(z0, z1 + 1):
+			for cx in range(x0, x1 + 1):
+				var k := cz * LIGHT_GRID_DIM + cx
+				if per_cell[k] == null:
+					per_cell[k] = []
+				per_cell[k].append([bright, i])
+	var ints := PackedInt32Array()
+	ints.resize(LIGHT_GRID_DIM * LIGHT_GRID_DIM * (LIGHT_GRID_SLOTS + 1))
+	for k in per_cell.size():
+		var list = per_cell[k]
+		if list == null:
+			continue
+		if list.size() > LIGHT_GRID_SLOTS:
+			list.sort_custom(func(a, b): return a[0] > b[0])
+			if not _grid_overflow_warned:
+				_grid_overflow_warned = true
+				push_warning("RayTracing: more than %d lights reach one light-grid cell; the dimmest are skipped there." % LIGHT_GRID_SLOTS)
+		var n := mini(list.size(), LIGHT_GRID_SLOTS)
+		var base := k * (LIGHT_GRID_SLOTS + 1)
+		ints[base] = n
+		for j in n:
+			ints[base + 1 + j] = list[j][1]
+	var bytes := ints.to_byte_array()
+	if bytes != _prev_grid_bytes:
+		rd.buffer_update(light_grid_ssbo, 0, bytes.size(), bytes)
+		_prev_grid_bytes = bytes
+	_light_grid_params = Vector4(ox, oz, cell, float(LIGHT_GRID_DIM))
+
+
+## The camera position for this frame (light culling).
+static func cam_pos_for_lights(rd_data: RenderData) -> Vector3:
+	var sd := rd_data.get_render_scene_data()
+	return sd.get_cam_transform().origin if sd else Vector3.ZERO
+
+
+## Keep the `count` lights that matter most near `at`: directional lights first, then
+## omni/spot lights by energy over squared distance (within their range).
+static func _strongest_lights(all: Array[Dictionary], at: Vector3, count: int) -> Array[Dictionary]:
+	var scored: Array = []
+	for l: Dictionary in all:
+		var score := INF
+		if int(l["type"]) != 0:
+			var d := maxf((l["pos_or_dir"] as Vector3).distance_to(at) - float(l["range"]) * 0.5, 1.0)
+			score = float(l["energy"]) * float(l["range"]) / (d * d)
+		scored.append([score, l])
+	scored.sort_custom(func(a, b): return a[0] > b[0])
+	var out: Array[Dictionary] = []
+	for i in mini(count, scored.size()):
+		out.append(scored[i][1])
+	return out
 
 
 ## Godot's ambient light for hybrid mode, roughly as its renderer computes it:
@@ -2296,6 +2512,7 @@ func _light_entry(node: Node3D, bubble: Vector4) -> Dictionary:
 		return {
 			"type": 1,
 			"rt_shadow": not ol.shadow_enabled,
+			"size": ol.light_size,
 			"pos_or_dir": ol.global_transform.origin,
 			"spot_dir": Vector3.ZERO,
 			"range": ol.omni_range,
@@ -2312,6 +2529,7 @@ func _light_entry(node: Node3D, bubble: Vector4) -> Dictionary:
 		return {
 			"type": 2,
 			"rt_shadow": not sl.shadow_enabled,
+			"size": sl.light_size,
 			"pos_or_dir": sl.global_transform.origin,
 			"spot_dir": (-sl.global_transform.basis.z).normalized(),
 			"range": sl.spot_range,
@@ -2579,8 +2797,13 @@ func _get_or_create_view_state(color_image: RID, size: Vector2i, hybrid_rids: Ar
 			u.add_id(hybrid_rids[hi])
 			hybrid_uniforms.append(u)
 
+		var u_grid := RDUniform.new()
+		u_grid.uniform_type = RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER
+		u_grid.binding = 13
+		u_grid.add_id(light_grid_ssbo)
+
 		state["set"] = rd.uniform_set_create(
-			[u_image, u_tlas, u_params, u_instances, u_vertices, u_indices, u_lights, u_textures, u_accum, u_gbuf] + hybrid_uniforms,
+			[u_image, u_tlas, u_params, u_instances, u_vertices, u_indices, u_lights, u_textures, u_accum, u_gbuf, u_grid] + hybrid_uniforms,
 			shader,
 			0
 		)
