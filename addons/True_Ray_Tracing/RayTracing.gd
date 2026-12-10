@@ -14,6 +14,7 @@ enum DebugMode {
 	HYBRID_VELOCITY = 7,        ## Godot's motion vectors
 	HYBRID_POSITION_ERROR = 8,  ## |depth-rebuilt position - traced hit|: 1.0 = 10 cm
 	HYBRID_NORMAL_ERROR = 9,    ## angle between Godot's normal and the traced one: 1.0 = 45 degrees
+	HYBRID_LIGHT_RATIO = 10,    ## hybrid mode's lighting factor (white = fully lit, dark = shadowed)
 }
 
 const TEX_ARRAY_SIZE := 512
@@ -23,9 +24,11 @@ const SCRIPT_SCHEMA_VERSION := 5
 @export var render_in_editor: bool = true
 @export var debug_mode: DebugMode = DebugMode.FULL_RAYTRACED
 @export_range(0, 12) var max_reflection_bounces: int = 6
-## Hybrid mode (work in progress): read the visible surfaces from Godot's own depth
-## and normal buffers instead of tracing camera rays, so later passes can add ray
-## traced light on top of any material. For now it only feeds the HYBRID_* debug views.
+## Hybrid mode: keep Godot's own picture (any material, any shader) and add ray traced
+## shadows on top. The visible surfaces come from Godot's depth and normal buffers;
+## each light whose own `shadow_enabled` is OFF gets ray traced shadows (lights that
+## keep their raster shadows are left to Godot). The image is scaled per pixel by
+## (ambient + lit light) / (ambient + all light), so albedo and textures cancel out.
 @export var hybrid_mode: bool = false:
 	set(v):
 		hybrid_mode = v
@@ -92,7 +95,7 @@ struct LightData {
 	vec4 pos_type;     // xyz = position (omni/spot) or direction (dir), w = type (0=dir, 1=omni, 2=spot)
 	vec4 dir_range;    // xyz = forward dir (spot), w = range
 	vec4 color_energy; // rgb = color, w = energy
-	vec4 params;       // x = attenuation, y = spot_cos, z = spot_atten, w = 0
+	vec4 params;       // x = attenuation, y = spot_cos, z = spot_atten, w = 1 if hybrid mode traces its shadow
 };
 
 layout(location = 0) rayPayloadEXT HitPayload payload;
@@ -109,6 +112,7 @@ layout(set = 0, binding = 2, std140) uniform SceneParams {
 	vec4 env_params;          // x = light_count, y = debug_mode, z = shadow_refl_damp, w = frame index (noise seed)
 	vec4 accum_params;        // x = sample_count, y = max_samples, z = soft_shadow_radius, w = packed flags
 	vec4 hybrid_params;       // x = P[2][2], y = P[3][2] (view projection), z = hybrid on, w = raster fallback (bubble on)
+	vec4 hybrid_ambient;      // rgb = flat ambient light, w = sky ambient energy (if > 0: eval_sky(N) * w instead)
 } params;
 
 // Hybrid mode: Godot's own buffers for this view (1x1 placeholders when off).
@@ -360,6 +364,70 @@ vec3 eval_direct_lighting(
 	return direct;
 }
 
+// Hybrid mode: how much of the light Godot put on this pixel actually reaches it,
+// per colour channel: (ambient + sum of V_i * L_i) / (ambient + sum of L_i), with
+// L_i the light's diffuse irradiance as Godot computes it (its attenuation and spot
+// cone) and V_i its ray traced visibility. Lights that keep raster shadows count as V = 1.
+vec3 hybrid_light_ratio(vec3 P, vec3 N, float cam_dist, int light_count, float soft_radius, inout uint rng) {
+	vec3 ambient = params.hybrid_ambient.w > 0.0 ? eval_sky(N) * params.hybrid_ambient.w : params.hybrid_ambient.rgb;
+	vec3 total = ambient;
+	vec3 lit = ambient;
+	// Push the ray start off the surface by more as precision drops with distance.
+	vec3 origin = P + N * (0.004 + cam_dist * 0.0004);
+	for (int li = 0; li < light_count; li++) {
+		LightData light = lights.items[li];
+		float energy = light.color_energy.w;
+		if (energy <= 0.0) {
+			continue;
+		}
+		int l_type = int(light.pos_type.w + 0.5);
+		vec3 L;
+		float max_dist = 10000.0;
+		float atten = 1.0;
+		float cone = 0.0;
+		if (l_type == 0) {
+			L = normalize(-light.pos_type.xyz);
+			cone = soft_radius * 0.08;
+		} else {
+			vec3 to_light = light.pos_type.xyz - P;
+			float dist = length(to_light);
+			float range = max(light.dir_range.w, 0.001);
+			if (dist >= range) {
+				continue;
+			}
+			L = to_light / max(dist, 0.0001);
+			max_dist = max(dist - 0.01, 0.001);
+			cone = soft_radius > 0.0 ? atan(soft_radius / max(dist, 0.05)) : 0.0;
+			// Godot's omni falloff: a smooth window times distance^-attenuation.
+			float nd = dist / range;
+			nd = max(1.0 - nd * nd * nd * nd, 0.0);
+			atten = nd * nd * pow(max(dist, 0.0001), -max(light.params.x, 0.0));
+			if (l_type == 2) {
+				float spot_cut = light.params.y;
+				float scos = max(dot(-L, normalize(light.dir_range.xyz)), spot_cut);
+				float rim = max(0.0001, (1.0 - scos) / max(1.0 - spot_cut, 0.0001));
+				atten *= 1.0 - pow(rim, max(light.params.z, 0.0001));
+			}
+		}
+		float NdotL = max(dot(N, L), 0.0);
+		if (NdotL <= 0.0 || atten <= 1e-5) {
+			continue;
+		}
+		vec3 Li = light.color_energy.rgb * energy * atten * NdotL;
+		total += Li;
+		if (light.params.w > 0.5) {
+			vec3 dir = sample_cone(L, cone, rng);
+			if (dot(dir, N) <= 0.001) {
+				dir = L;
+			}
+			lit += Li * trace_shadow_transmittance(origin, dir, max_dist);
+		} else {
+			lit += Li;
+		}
+	}
+	return lit / max(total, vec3(1e-5));
+}
+
 void main() {
 	ivec2 pixel = ivec2(gl_LaunchIDEXT.xy);
 	ivec2 img_size = ivec2(gl_LaunchSizeEXT.xy);
@@ -370,6 +438,42 @@ void main() {
 	int sample_count = int(params.accum_params.x + 0.5);
 	int max_samples = int(params.accum_params.y + 0.5);
 	bool use_accum = sample_count > 0;
+
+	int dbg = int(params.env_params.y + 0.5);
+	if (params.hybrid_params.z > 0.5 && (dbg == 0 || dbg == 10)) {
+		// Hybrid: scale Godot's own pixel by the ray traced lighting factor.
+		vec4 wp = hybrid_world_position(pixel, img_size);
+		if (wp.w == 0.0) {
+			imageStore(gbuffer_image, pixel, vec4(0.0, 0.0, 0.0, -1.0));
+			return;  // sky: nothing to shade
+		}
+		vec3 N = hybrid_world_normal(pixel);
+		float cam_dist = distance(wp.xyz, params.cam_to_world[3].xyz);
+		vec3 ratio;
+		if (use_accum && sample_count > max_samples) {
+			ratio = imageLoad(accum_image, pixel).rgb;  // converged
+		} else {
+			int h_spf = use_accum ? clamp((int(params.accum_params.w + 0.5) >> 3) & 15, 1, 8) : 1;
+			ratio = vec3(0.0);
+			for (int s = 0; s < h_spf; s++) {
+				uint rng = pcg_hash(uint(pixel.x) * 1973u + uint(pixel.y) * 9277u
+						+ uint(max(sample_count, 1) * 8 + s) * 26699u + uint(params.env_params.w) * 7919u + 911u);
+				ratio += hybrid_light_ratio(wp.xyz, N, cam_dist, int(params.env_params.x + 0.5),
+						use_accum ? params.accum_params.z : 0.0, rng);
+			}
+			ratio /= float(h_spf);
+			if (use_accum) {
+				if (sample_count > 1) {
+					ratio = mix(imageLoad(accum_image, pixel).rgb, ratio, 1.0 / float(sample_count));
+				}
+				imageStore(accum_image, pixel, vec4(ratio, 1.0));
+			}
+		}
+		imageStore(gbuffer_image, pixel, vec4(N, cam_dist));
+		vec4 raster = imageLoad(color_image, pixel);
+		imageStore(color_image, pixel, dbg == 10 ? vec4(ratio, 1.0) : vec4(raster.rgb * ratio, raster.a));
+		return;
+	}
 
 	if (use_accum && sample_count > max_samples) {
 		vec4 converged = imageLoad(accum_image, pixel);
@@ -1176,7 +1280,7 @@ func _initialize_rt() -> void:
 	denoise_pipeline = rd.compute_pipeline_create(denoise_shader)
 
 	var empty_ubo := PackedByteArray()
-	empty_ubo.resize(176)
+	empty_ubo.resize(192)
 	params_ubo = rd.uniform_buffer_create(empty_ubo.size(), empty_ubo)
 
 	var samp_state := RDSamplerState.new()
@@ -1502,24 +1606,25 @@ func _sync_scene_from_main_thread() -> void:
 			var we := node as WorldEnvironment
 			if we.environment != null:
 				var env := we.environment
+				env_sky["ambient"] = _godot_ambient(env)
 				if env.background_mode == Environment.BG_COLOR:
-					env_sky = { "top": env.background_color, "horizon": env.background_color, "ground": env.background_color }
+					env_sky.merge({ "top": env.background_color, "horizon": env.background_color, "ground": env.background_color }, true)
 				elif env.background_mode == Environment.BG_SKY and env.sky != null:
 					var sky_mat := env.sky.sky_material
 					if sky_mat is ProceduralSkyMaterial:
 						var psm := sky_mat as ProceduralSkyMaterial
-						env_sky = {
+						env_sky.merge({
 							"top": psm.sky_top_color,
 							"horizon": psm.sky_horizon_color,
 							"ground": psm.ground_bottom_color.lerp(psm.ground_horizon_color, 0.5),
-						}
+						}, true)
 					elif sky_mat is PhysicalSkyMaterial:
 						var phsm := sky_mat as PhysicalSkyMaterial
-						env_sky = {
+						env_sky.merge({
 							"top": phsm.rayleigh_color,
 							"horizon": phsm.rayleigh_color.lerp(Color(0.85, 0.90, 0.96), 0.65),
 							"ground": phsm.ground_color,
-						}
+						}, true)
 		elif node is Light3D:
 			light_nodes.append(node)
 			var ld := _light_entry(node, bubble)
@@ -1977,7 +2082,7 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 		light_floats[base + 12] = float(l["attenuation"])
 		light_floats[base + 13] = float(l["spot_cos"])
 		light_floats[base + 14] = float(l["spot_atten"])
-		light_floats[base + 15] = 0.0
+		light_floats[base + 15] = 1.0 if l.get("rt_shadow", false) else 0.0
 
 	var light_bytes := light_floats.to_byte_array()
 	if light_bytes != _prev_light_bytes:
@@ -1989,7 +2094,11 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 
 	rd.buffer_update(lights_ssbo, 0, light_bytes.size(), light_bytes)
 
-	var use_env_sky := sync_world_environment and not frame_env_sky.is_empty()
+	var use_env_sky := sync_world_environment and frame_env_sky.has("top")
+	# Hybrid mode's ambient term: flat colour, or the sky gradient times an energy.
+	var amb: Vector4 = frame_env_sky.get("ambient", Vector4(0.0, 0.0, 0.0, 1.0))
+	var hybrid_amb := Color(amb.x, amb.y, amb.z)
+	var hybrid_amb_sky: float = amb.w
 	var active_top: Color = frame_env_sky.get("top", sky_color) if use_env_sky else sky_color
 	var active_horizon: Color = frame_env_sky.get("horizon", sky_horizon_color) if use_env_sky else sky_horizon_color
 	var active_ground: Color = frame_env_sky.get("ground", sky_ground_color) if use_env_sky else sky_ground_color
@@ -2071,6 +2180,7 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 			float(active_lights.size()), float(debug_mode), shadow_reflection_dampening, float(_frame_index),
 			sample_count_param, float(max_accumulated_samples), soft_shadow_radius, float(quality_flags),
 			proj.z.z, proj.w.z, 1.0 if hybrid_on else 0.0, 1.0 if raster_fallback else 0.0,
+			hybrid_amb.r, hybrid_amb.g, hybrid_amb.b, hybrid_amb_sky,
 		]).to_byte_array()
 		rd.buffer_update(params_ubo, 0, ubo_data.size(), ubo_data)
 		_frame_index = (_frame_index + 1) % 65536
@@ -2089,6 +2199,7 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 			and debug_mode != DebugMode.NORMALS
 			and debug_mode != DebugMode.ALBEDO
 			and debug_mode < DebugMode.HYBRID_POSITION
+			and not hybrid_on  # it filters the colour; hybrid's factor is filtered in its own pass
 		)
 		if should_denoise:
 			var fade_samples := mini(max_accumulated_samples, 48)
@@ -2142,12 +2253,33 @@ func _free_state_resources(entry: Dictionary) -> void:
 		entry[t_key] = RID()
 
 
+## Godot's ambient light for hybrid mode, roughly as its renderer computes it:
+## xyz = a flat colour (already times energy), w = an energy for the sky gradient
+## (used instead when > 0).
+static func _godot_ambient(env: Environment) -> Vector4:
+	var e := env.ambient_light_energy
+	match env.ambient_light_source:
+		Environment.AMBIENT_SOURCE_DISABLED:
+			return Vector4.ZERO
+		Environment.AMBIENT_SOURCE_COLOR:
+			var c := env.ambient_light_color.srgb_to_linear() * e
+			return Vector4(c.r, c.g, c.b, 0.0)
+		Environment.AMBIENT_SOURCE_SKY:
+			return Vector4(0.0, 0.0, 0.0, e)
+	# Background: the clear colour, or the sky.
+	if env.background_mode == Environment.BG_COLOR:
+		var b := env.background_color.srgb_to_linear() * e
+		return Vector4(b.r, b.g, b.b, 0.0)
+	return Vector4(0.0, 0.0, 0.0, e)
+
+
 ## One light's entry for the GPU, or {} if it can't reach into the bubble.
 func _light_entry(node: Node3D, bubble: Vector4) -> Dictionary:
 	if node is DirectionalLight3D:
 		var dl := node as DirectionalLight3D
 		return {
 			"type": 0,
+			"rt_shadow": not dl.shadow_enabled,
 			"pos_or_dir": (-dl.global_transform.basis.z).normalized(),
 			"spot_dir": Vector3.ZERO,
 			"range": 10000.0,
@@ -2163,6 +2295,7 @@ func _light_entry(node: Node3D, bubble: Vector4) -> Dictionary:
 			return {}
 		return {
 			"type": 1,
+			"rt_shadow": not ol.shadow_enabled,
 			"pos_or_dir": ol.global_transform.origin,
 			"spot_dir": Vector3.ZERO,
 			"range": ol.omni_range,
@@ -2178,6 +2311,7 @@ func _light_entry(node: Node3D, bubble: Vector4) -> Dictionary:
 			return {}
 		return {
 			"type": 2,
+			"rt_shadow": not sl.shadow_enabled,
 			"pos_or_dir": sl.global_transform.origin,
 			"spot_dir": (-sl.global_transform.basis.z).normalized(),
 			"range": sl.spot_range,
