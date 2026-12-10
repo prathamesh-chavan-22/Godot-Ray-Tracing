@@ -40,6 +40,18 @@ const SCRIPT_SCHEMA_VERSION := 5
 @export_range(1.0, 2.5) var default_glass_ior: float = 1.5
 @export_range(64, 8192) var max_multimesh_instances: int = 1024
 
+@export_group("RT Bubble (large worlds)")
+## Only ray trace what lies within this distance of the camera (or of the node in
+## the `bubble_center_group`). Meshes, MultiMesh instances and lights farther away
+## are left out of the acceleration structure entirely. 0 = trace the whole scene.
+@export_range(0.0, 2000.0, 1.0, "or_greater", "suffix:m") var rt_radius: float = 0.0
+## If a node in this group exists, the bubble follows it (e.g. the player) instead of the camera.
+@export var bubble_center_group: StringName = &"rt_bubble_center"
+## Walk the scene again only after the centre moves this far (or after bubble_rescan_seconds);
+## in between, the last scan is reused. Moving objects belong in the `rt_dynamic` group.
+@export_range(1.0, 200.0, 1.0, "suffix:m") var bubble_rescan_distance: float = 20.0
+@export_range(0.1, 10.0, 0.1, "suffix:s") var bubble_rescan_seconds: float = 1.0
+
 @export_group("Path Tracing, GI & Denoiser")
 @export var temporal_accumulation: bool = true
 @export var editor_auto_converge: bool = true
@@ -96,7 +108,7 @@ layout(set = 0, binding = 2, std140) uniform SceneParams {
 	vec4 sky_ground_gi;       // xyz = sky ground, w = gi_intensity
 	vec4 env_params;          // x = light_count, y = debug_mode, z = shadow_refl_damp, w = frame index (noise seed)
 	vec4 accum_params;        // x = sample_count, y = max_samples, z = soft_shadow_radius, w = packed flags
-	vec4 hybrid_params;       // x = P[2][2], y = P[3][2] (view projection), z = hybrid on, w = 0
+	vec4 hybrid_params;       // x = P[2][2], y = P[3][2] (view projection), z = hybrid on, w = raster fallback (bubble on)
 } params;
 
 // Hybrid mode: Godot's own buffers for this view (1x1 placeholders when off).
@@ -410,6 +422,10 @@ void main() {
 
 	vec3 frame_sum = vec3(0.0);
 	vec4 primary_gbuf = vec4(0.0, 0.0, 0.0, -1.0);
+	// RT bubble: a camera ray that misses where Godot drew something has met an
+	// object outside the bubble; keep Godot's own pixel there.
+	bool raster_fallback = params.hybrid_params.w > 0.5 && texelFetch(depth_tex, pixel, 0).r > 0.0;
+	bool keep_raster = false;
 
 	for (int s = 0; s < spf; s++) {
 		uint rng = pcg_hash(
@@ -455,6 +471,10 @@ void main() {
 			);
 
 			if (!payload.hit) {
+				if (i == 0 && raster_fallback) {
+					keep_raster = true;
+					break;
+				}
 				if (debug_mode == 1 || debug_mode == 2 || debug_mode >= 5) {
 					sample_col = vec3(0.0);
 				} else if (debug_mode == 4 && i == 0) {
@@ -660,6 +680,10 @@ void main() {
 		frame_sum += sample_col;
 	}
 
+	if (keep_raster) {
+		imageStore(gbuffer_image, pixel, vec4(0.0, 0.0, 0.0, -1.0));  // the denoiser leaves it alone
+		return;
+	}
 	vec3 result = frame_sum / float(spf);
 
 	if (use_accum) {
@@ -912,6 +936,21 @@ var _tex_id_to_layer: Dictionary = {}
 var _view_states: Dictionary = {}
 ## Counts rendered frames; fed to the shader as a noise seed (wraps, stays exact as a float).
 var _frame_index: int = 0
+## Last frame's costs, for profiling: main-thread scene sync (ms), render-thread
+## CPU work before the trace (ms), and how many instances went into the TLAS.
+var stats := {"sync_ms": 0.0, "render_cpu_ms": 0.0, "tlas_instances": 0}
+# The RT bubble's last full scan (main thread).
+var _scan_valid := false
+var _scan_centre := Vector3.ZERO
+var _scan_msec := 0
+var _scan_static: Array[Dictionary] = []
+var _scan_dynamic: Array[Node] = []
+var _scan_lights: Array[Node3D] = []
+var _scan_env: Dictionary = {}
+# What the TLAS was last built from (render thread): skip the rebuild when it's unchanged.
+var _tlas_source: Array = []
+var _tlas_generation := 0
+var _tlas_built_generation := -1
 var _prev_inst_bytes := PackedByteArray()
 var _prev_light_bytes := PackedByteArray()
 
@@ -1182,6 +1221,7 @@ func _ensure_tlas_capacity(needed: int) -> void:
 		return
 
 	_tlas_capacity = maxi(needed * 2, 64)
+	_tlas_generation += 1
 	_invalidate_uniform_sets()
 
 	if tlas.is_valid():
@@ -1398,6 +1438,7 @@ func _sync_scene_from_main_thread() -> void:
 	var root := _get_active_scene_root()
 	if root == null:
 		return
+	var t_sync := Time.get_ticks_usec()
 
 	var new_surfaces: Array[Dictionary] = []
 	var new_textures: Array[Dictionary] = []
@@ -1405,6 +1446,48 @@ func _sync_scene_from_main_thread() -> void:
 	var frame_lights: Array[Dictionary] = []
 	var seen_keys: Dictionary = {}
 	var env_sky: Dictionary = {}
+
+	var bubble := _bubble_sphere(root)  # xyz = centre, w = radius (w <= 0: no bubble)
+	var centre := Vector3(bubble.x, bubble.y, bubble.z)
+
+	# Inside the bubble, reuse the last full scan until the centre has moved
+	# bubble_rescan_distance or bubble_rescan_seconds have passed: only lights and
+	# nodes in the `rt_dynamic` group are re-read every frame.
+	if (bubble.w > 0.0 and _scan_valid
+			and centre.distance_to(_scan_centre) <= bubble_rescan_distance
+			and Time.get_ticks_msec() - _scan_msec < int(bubble_rescan_seconds * 1000.0)):
+		for ln in _scan_lights:
+			if is_instance_valid(ln) and ln.is_visible_in_tree():
+				var ld := _light_entry(ln, bubble)
+				if not ld.is_empty():
+					frame_lights.append(ld)
+		if _scan_dynamic.is_empty():
+			frame_instances = _scan_static  # the same array: the render thread skips the TLAS rebuild
+		else:
+			frame_instances = _scan_static.duplicate()
+			for dn in _scan_dynamic:
+				if is_instance_valid(dn) and dn.is_visible_in_tree():
+					_gather_geometry(dn, bubble, new_surfaces, new_textures, frame_instances, seen_keys)
+		_mutex.lock()
+		if not new_surfaces.is_empty():
+			_pending_new_surfaces.append_array(new_surfaces)
+		if not new_textures.is_empty():
+			_pending_new_textures.append_array(new_textures)
+		_latest_instances = frame_instances
+		_latest_lights = frame_lights
+		_latest_env_sky = _scan_env
+		_mutex.unlock()
+		stats["sync_ms"] = float(Time.get_ticks_usec() - t_sync) / 1000.0
+		return
+
+	# Full scan. With a bubble, gather a little wider (by the rescan distance) so
+	# nothing pops in before the next scan.
+	var scan_bubble := bubble
+	if bubble.w > 0.0:
+		scan_bubble.w += bubble_rescan_distance
+	var static_instances: Array[Dictionary] = []
+	var dynamic_nodes: Array[Node] = []
+	var light_nodes: Array[Node3D] = []
 
 	var stack: Array[Node] = [root]
 	while not stack.is_empty():
@@ -1437,67 +1520,30 @@ func _sync_scene_from_main_thread() -> void:
 							"horizon": phsm.rayleigh_color.lerp(Color(0.85, 0.90, 0.96), 0.65),
 							"ground": phsm.ground_color,
 						}
-		elif node is DirectionalLight3D:
-			var dl := node as DirectionalLight3D
-			frame_lights.append({
-				"type": 0,
-				"pos_or_dir": (-dl.global_transform.basis.z).normalized(),
-				"spot_dir": Vector3.ZERO,
-				"range": 10000.0,
-				"color": dl.light_color,
-				"energy": dl.light_energy,
-				"attenuation": 1.0,
-				"spot_cos": 0.0,
-				"spot_atten": 1.0,
-			})
-		elif node is OmniLight3D:
-			var ol := node as OmniLight3D
-			frame_lights.append({
-				"type": 1,
-				"pos_or_dir": ol.global_transform.origin,
-				"spot_dir": Vector3.ZERO,
-				"range": ol.omni_range,
-				"color": ol.light_color,
-				"energy": ol.light_energy,
-				"attenuation": ol.omni_attenuation,
-				"spot_cos": 0.0,
-				"spot_atten": 1.0,
-			})
-		elif node is SpotLight3D:
-			var sl := node as SpotLight3D
-			frame_lights.append({
-				"type": 2,
-				"pos_or_dir": sl.global_transform.origin,
-				"spot_dir": (-sl.global_transform.basis.z).normalized(),
-				"range": sl.spot_range,
-				"color": sl.light_color,
-				"energy": sl.light_energy,
-				"attenuation": sl.spot_attenuation,
-				"spot_cos": cos(deg_to_rad(sl.spot_angle)),
-				"spot_atten": sl.spot_angle_attenuation,
-			})
-		elif node is MeshInstance3D:
-			var mi := node as MeshInstance3D
-			_collect_mesh_surfaces(mi.mesh, mi.global_transform, mi, null, Color.WHITE, new_surfaces, new_textures, frame_instances, seen_keys)
-		elif node is MultiMeshInstance3D:
-			var mmi := node as MultiMeshInstance3D
-			var mm := mmi.multimesh
-			if mm != null and mm.mesh != null and mm.transform_format == MultiMesh.TRANSFORM_3D:
-				var inst_count := mm.visible_instance_count if mm.visible_instance_count >= 0 else mm.instance_count
-				inst_count = mini(inst_count, max_multimesh_instances)
-				var base_xform := mmi.global_transform
-				var mat_ovr := mmi.material_override
-				for idx in range(inst_count):
-					var xform := base_xform * mm.get_instance_transform(idx)
-					var tint := mm.get_instance_color(idx) if mm.use_colors else Color.WHITE
-					_collect_mesh_surfaces(mm.mesh, xform, null, mat_ovr, tint, new_surfaces, new_textures, frame_instances, seen_keys)
-		elif node is CSGShape3D:
-			var csg := node as CSGShape3D
-			if csg.is_root_shape():
-				var csg_meshes := csg.get_meshes()
-				if csg_meshes.size() >= 2 and csg_meshes[1] is Mesh:
-					var csg_xform := csg.global_transform * (csg_meshes[0] as Transform3D)
-					_collect_mesh_surfaces(csg_meshes[1] as Mesh, csg_xform, null, csg.material_override, Color.WHITE, new_surfaces, new_textures, frame_instances, seen_keys)
+		elif node is Light3D:
+			light_nodes.append(node)
+			var ld := _light_entry(node, bubble)
+			if not ld.is_empty():
+				frame_lights.append(ld)
+		elif node is MeshInstance3D or node is MultiMeshInstance3D or node is CSGShape3D:
+			if node.is_in_group(&"rt_dynamic"):
+				dynamic_nodes.append(node)
+				_gather_geometry(node, bubble, new_surfaces, new_textures, frame_instances, seen_keys)
+			else:
+				_gather_geometry(node, scan_bubble, new_surfaces, new_textures, static_instances, seen_keys)
+
+	# Keep this scan for the frames that follow.
+	_scan_valid = bubble.w > 0.0
+	_scan_centre = centre
+	_scan_msec = Time.get_ticks_msec()
+	_scan_static = static_instances
+	_scan_dynamic = dynamic_nodes
+	_scan_lights = light_nodes
+	_scan_env = env_sky
+	if frame_instances.is_empty():
+		frame_instances = static_instances
+	else:
+		frame_instances.append_array(static_instances)
 
 	var removed_keys: Array[String] = []
 	for k in _known_surface_keys.keys():
@@ -1520,6 +1566,7 @@ func _sync_scene_from_main_thread() -> void:
 	_latest_lights = frame_lights
 	_latest_env_sky = env_sky
 	_mutex.unlock()
+	stats["sync_ms"] = float(Time.get_ticks_usec() - t_sync) / 1000.0
 
 
 func _extract_surface_arrays(mesh: Mesh, surface_idx: int) -> Dictionary:
@@ -1783,6 +1830,7 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 
 	if frame_instances.is_empty():
 		return
+	var t_render := Time.get_ticks_usec()
 
 	var render_scene_buffers: RenderSceneBuffersRD = p_render_data.get_render_scene_buffers()
 	var render_scene_data: RenderSceneDataRD = p_render_data.get_render_scene_data()
@@ -1793,89 +1841,99 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 	if size.x <= 0 or size.y <= 0:
 		return
 
-	var rd_instances: Array[RDAccelerationStructureInstance] = []
-	var valid_entries: Array[Dictionary] = []
-	for item in frame_instances:
-		if _blas_cache.has(item.get("key", "")):
-			valid_entries.append(item)
+	# The bubble hands over the very same array while its scan is reused (and nothing
+	# dynamic moved): the TLAS is still valid, so skip packing and rebuilding it.
+	var scene_changed := false
+	var reuse_tlas: bool = (is_same(frame_instances, _tlas_source) and not mega_dirty
+			and new_textures.is_empty() and _tlas_built_generation == _tlas_generation and tlas.is_valid())
+	if not reuse_tlas:
+		var rd_instances: Array[RDAccelerationStructureInstance] = []
+		var valid_entries: Array[Dictionary] = []
+		for item in frame_instances:
+			if _blas_cache.has(item.get("key", "")):
+				valid_entries.append(item)
 
-	if valid_entries.is_empty():
-		return
+		if valid_entries.is_empty():
+			return
 
-	_ensure_tlas_capacity(valid_entries.size())
+		_ensure_tlas_capacity(valid_entries.size())
 
-	var inst_bytes := PackedByteArray()
-	inst_bytes.resize(valid_entries.size() * 80)
-	var tlas_signature := PackedByteArray()
-	tlas_signature.resize(valid_entries.size() * 48)
+		var inst_bytes := PackedByteArray()
+		inst_bytes.resize(valid_entries.size() * 80)
+		var tlas_signature := PackedByteArray()
+		tlas_signature.resize(valid_entries.size() * 48)
 
-	for idx in range(valid_entries.size()):
-		var item := valid_entries[idx]
-		var blas_info: Dictionary = _blas_cache[item["key"]]
-		var xform: Transform3D = item["transform"]
+		for idx in range(valid_entries.size()):
+			var item := valid_entries[idx]
+			var blas_info: Dictionary = _blas_cache[item["key"]]
+			var xform: Transform3D = item["transform"]
 
-		var rdi := RDAccelerationStructureInstance.new()
-		rdi.blas = blas_info["blas"]
-		rdi.hit_sbt_range = sbt_range
-		rdi.id = idx
-		rdi.mask = 0xFF
-		rdi.transform = xform
-		rd_instances.append(rdi)
+			var rdi := RDAccelerationStructureInstance.new()
+			rdi.blas = blas_info["blas"]
+			rdi.hit_sbt_range = sbt_range
+			rdi.id = idx
+			rdi.mask = 0xFF
+			rdi.transform = xform
+			rd_instances.append(rdi)
 
-		var off := idx * 80
-		var albedo: Color = item.get("albedo", Color.WHITE)
-		var emission: Color = item.get("emission", Color.BLACK)
-		var uv_s: Vector2 = item.get("uv_scale", Vector2.ONE)
-		var uv_o: Vector2 = item.get("uv_offset", Vector2.ZERO)
+			var off := idx * 80
+			var albedo: Color = item.get("albedo", Color.WHITE)
+			var emission: Color = item.get("emission", Color.BLACK)
+			var uv_s: Vector2 = item.get("uv_scale", Vector2.ONE)
+			var uv_o: Vector2 = item.get("uv_offset", Vector2.ZERO)
 
-		inst_bytes.encode_float(off + 0, albedo.r)
-		inst_bytes.encode_float(off + 4, albedo.g)
-		inst_bytes.encode_float(off + 8, albedo.b)
-		inst_bytes.encode_float(off + 12, albedo.a)
+			inst_bytes.encode_float(off + 0, albedo.r)
+			inst_bytes.encode_float(off + 4, albedo.g)
+			inst_bytes.encode_float(off + 8, albedo.b)
+			inst_bytes.encode_float(off + 12, albedo.a)
 
-		inst_bytes.encode_float(off + 16, float(item.get("roughness", 0.5)))
-		inst_bytes.encode_float(off + 20, float(item.get("metallic", 0.0)))
-		inst_bytes.encode_float(off + 24, float(item.get("emission_energy", 0.0)))
-		inst_bytes.encode_float(off + 28, float(_tex_id_to_layer.get(item.get("tex_id", -1), -1)))
+			inst_bytes.encode_float(off + 16, float(item.get("roughness", 0.5)))
+			inst_bytes.encode_float(off + 20, float(item.get("metallic", 0.0)))
+			inst_bytes.encode_float(off + 24, float(item.get("emission_energy", 0.0)))
+			inst_bytes.encode_float(off + 28, float(_tex_id_to_layer.get(item.get("tex_id", -1), -1)))
 
-		inst_bytes.encode_float(off + 32, emission.r)
-		inst_bytes.encode_float(off + 36, emission.g)
-		inst_bytes.encode_float(off + 40, emission.b)
-		inst_bytes.encode_float(off + 44, float(item.get("ior", 0.0)))
+			inst_bytes.encode_float(off + 32, emission.r)
+			inst_bytes.encode_float(off + 36, emission.g)
+			inst_bytes.encode_float(off + 40, emission.b)
+			inst_bytes.encode_float(off + 44, float(item.get("ior", 0.0)))
 
-		inst_bytes.encode_u32(off + 48, blas_info["first_index"])
-		inst_bytes.encode_u32(off + 52, blas_info["first_vertex"])
-		inst_bytes.encode_u32(off + 56, 0)
-		inst_bytes.encode_u32(off + 60, 0)
+			inst_bytes.encode_u32(off + 48, blas_info["first_index"])
+			inst_bytes.encode_u32(off + 52, blas_info["first_vertex"])
+			inst_bytes.encode_u32(off + 56, 0)
+			inst_bytes.encode_u32(off + 60, 0)
 
-		inst_bytes.encode_float(off + 64, uv_s.x)
-		inst_bytes.encode_float(off + 68, uv_s.y)
-		inst_bytes.encode_float(off + 72, uv_o.x)
-		inst_bytes.encode_float(off + 76, uv_o.y)
+			inst_bytes.encode_float(off + 64, uv_s.x)
+			inst_bytes.encode_float(off + 68, uv_s.y)
+			inst_bytes.encode_float(off + 72, uv_o.x)
+			inst_bytes.encode_float(off + 76, uv_o.y)
 
-		var s_off := idx * 48
-		tlas_signature.encode_float(s_off + 0, xform.basis.x.x)
-		tlas_signature.encode_float(s_off + 4, xform.basis.x.y)
-		tlas_signature.encode_float(s_off + 8, xform.basis.x.z)
-		tlas_signature.encode_float(s_off + 12, xform.basis.y.x)
-		tlas_signature.encode_float(s_off + 16, xform.basis.y.y)
-		tlas_signature.encode_float(s_off + 20, xform.basis.y.z)
-		tlas_signature.encode_float(s_off + 24, xform.basis.z.x)
-		tlas_signature.encode_float(s_off + 28, xform.basis.z.y)
-		tlas_signature.encode_float(s_off + 32, xform.basis.z.z)
-		tlas_signature.encode_float(s_off + 36, xform.origin.x)
-		tlas_signature.encode_float(s_off + 40, xform.origin.y)
-		tlas_signature.encode_float(s_off + 44, xform.origin.z)
+			var s_off := idx * 48
+			tlas_signature.encode_float(s_off + 0, xform.basis.x.x)
+			tlas_signature.encode_float(s_off + 4, xform.basis.x.y)
+			tlas_signature.encode_float(s_off + 8, xform.basis.x.z)
+			tlas_signature.encode_float(s_off + 12, xform.basis.y.x)
+			tlas_signature.encode_float(s_off + 16, xform.basis.y.y)
+			tlas_signature.encode_float(s_off + 20, xform.basis.y.z)
+			tlas_signature.encode_float(s_off + 24, xform.basis.z.x)
+			tlas_signature.encode_float(s_off + 28, xform.basis.z.y)
+			tlas_signature.encode_float(s_off + 32, xform.basis.z.z)
+			tlas_signature.encode_float(s_off + 36, xform.origin.x)
+			tlas_signature.encode_float(s_off + 40, xform.origin.y)
+			tlas_signature.encode_float(s_off + 44, xform.origin.z)
 
-	var combined_inst := PackedByteArray()
-	combined_inst.append_array(inst_bytes)
-	combined_inst.append_array(tlas_signature)
+		var combined_inst := PackedByteArray()
+		combined_inst.append_array(inst_bytes)
+		combined_inst.append_array(tlas_signature)
 
-	var scene_changed := mega_dirty or not new_textures.is_empty() or (combined_inst != _prev_inst_bytes)
-	_prev_inst_bytes = combined_inst
+		scene_changed = mega_dirty or not new_textures.is_empty() or (combined_inst != _prev_inst_bytes)
+		_prev_inst_bytes = combined_inst
 
-	rd.buffer_update(instances_ssbo, 0, inst_bytes.size(), inst_bytes)
-	rd.tlas_build(tlas, rd_instances)
+		rd.buffer_update(instances_ssbo, 0, inst_bytes.size(), inst_bytes)
+		rd.tlas_build(tlas, rd_instances)
+		stats["tlas_instances"] = rd_instances.size()
+		_tlas_source = frame_instances
+		_tlas_built_generation = _tlas_generation
+	stats["render_cpu_ms"] = float(Time.get_ticks_usec() - t_render) / 1000.0
 
 	var active_lights := frame_lights
 	if active_lights.is_empty():
@@ -1973,7 +2031,8 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 
 		var proj: Projection = render_scene_data.get_view_projection(view)
 		var hybrid_rids := _hybrid_buffers(render_scene_buffers, view)
-		var hybrid_on: bool = hybrid_rids[0] != hybrid_dummy_tex
+		var hybrid_on: bool = hybrid_mode and hybrid_rids[0] != hybrid_dummy_tex
+		var raster_fallback: bool = rt_radius > 0.0 and hybrid_rids[0] != hybrid_dummy_tex
 		var state := _get_or_create_view_state(color_image, size, hybrid_rids)
 		var uniform_set: RID = state.get("set", RID())
 		if not uniform_set.is_valid():
@@ -2011,7 +2070,7 @@ func _render_callback(p_effect_callback_type: int, p_render_data: RenderData) ->
 			active_ground.r, active_ground.g, active_ground.b, gi_intensity,
 			float(active_lights.size()), float(debug_mode), shadow_reflection_dampening, float(_frame_index),
 			sample_count_param, float(max_accumulated_samples), soft_shadow_radius, float(quality_flags),
-			proj.z.z, proj.w.z, 1.0 if hybrid_on else 0.0, 0.0,
+			proj.z.z, proj.w.z, 1.0 if hybrid_on else 0.0, 1.0 if raster_fallback else 0.0,
 		]).to_byte_array()
 		rd.buffer_update(params_ubo, 0, ubo_data.size(), ubo_data)
 		_frame_index = (_frame_index + 1) % 65536
@@ -2083,15 +2142,169 @@ func _free_state_resources(entry: Dictionary) -> void:
 		entry[t_key] = RID()
 
 
+## One light's entry for the GPU, or {} if it can't reach into the bubble.
+func _light_entry(node: Node3D, bubble: Vector4) -> Dictionary:
+	if node is DirectionalLight3D:
+		var dl := node as DirectionalLight3D
+		return {
+			"type": 0,
+			"pos_or_dir": (-dl.global_transform.basis.z).normalized(),
+			"spot_dir": Vector3.ZERO,
+			"range": 10000.0,
+			"color": dl.light_color,
+			"energy": dl.light_energy,
+			"attenuation": 1.0,
+			"spot_cos": 0.0,
+			"spot_atten": 1.0,
+		}
+	if node is OmniLight3D:
+		var ol := node as OmniLight3D
+		if bubble.w > 0.0 and _outside_bubble(ol.global_position, ol.omni_range, bubble):
+			return {}
+		return {
+			"type": 1,
+			"pos_or_dir": ol.global_transform.origin,
+			"spot_dir": Vector3.ZERO,
+			"range": ol.omni_range,
+			"color": ol.light_color,
+			"energy": ol.light_energy,
+			"attenuation": ol.omni_attenuation,
+			"spot_cos": 0.0,
+			"spot_atten": 1.0,
+		}
+	if node is SpotLight3D:
+		var sl := node as SpotLight3D
+		if bubble.w > 0.0 and _outside_bubble(sl.global_position, sl.spot_range, bubble):
+			return {}
+		return {
+			"type": 2,
+			"pos_or_dir": sl.global_transform.origin,
+			"spot_dir": (-sl.global_transform.basis.z).normalized(),
+			"range": sl.spot_range,
+			"color": sl.light_color,
+			"energy": sl.light_energy,
+			"attenuation": sl.spot_attenuation,
+			"spot_cos": cos(deg_to_rad(sl.spot_angle)),
+			"spot_atten": sl.spot_angle_attenuation,
+		}
+	return {}
+
+
+## A mesh, MultiMesh or CSG node's surfaces that lie in the bubble (all of them if w <= 0).
+func _gather_geometry(node: Node, bubble: Vector4, new_surfaces: Array[Dictionary],
+		new_textures: Array[Dictionary], out: Array[Dictionary], seen_keys: Dictionary) -> void:
+	if node is MeshInstance3D:
+		var mi := node as MeshInstance3D
+		if bubble.w > 0.0 and not _aabb_in_bubble(mi.global_transform * mi.get_aabb(), bubble):
+			return
+		_collect_mesh_surfaces(mi.mesh, mi.global_transform, mi, null, Color.WHITE, new_surfaces, new_textures, out, seen_keys)
+	elif node is MultiMeshInstance3D:
+		var mmi := node as MultiMeshInstance3D
+		var mm := mmi.multimesh
+		if mm == null or mm.mesh == null or mm.transform_format != MultiMesh.TRANSFORM_3D:
+			return
+		var inst_count := mm.visible_instance_count if mm.visible_instance_count >= 0 else mm.instance_count
+		var base_xform := mmi.global_transform
+		var mat_ovr := mmi.material_override
+		var picked: PackedInt32Array
+		if bubble.w > 0.0:
+			# Whole chunk out of reach: skip it. Otherwise keep the instances
+			# inside (the cap then applies to those, not to the first N).
+			if not _aabb_in_bubble(base_xform * mm.get_aabb(), bubble):
+				return
+			picked = _multimesh_in_bubble(mm, inst_count, base_xform, bubble)
+		else:
+			picked = PackedInt32Array(range(mini(inst_count, max_multimesh_instances)))
+		for idx in picked:
+			var xform := base_xform * mm.get_instance_transform(idx)
+			var tint := mm.get_instance_color(idx) if mm.use_colors else Color.WHITE
+			_collect_mesh_surfaces(mm.mesh, xform, null, mat_ovr, tint, new_surfaces, new_textures, out, seen_keys)
+	elif node is CSGShape3D:
+		var csg := node as CSGShape3D
+		if not csg.is_root_shape():
+			return
+		if bubble.w > 0.0 and not _aabb_in_bubble(csg.global_transform * csg.get_aabb(), bubble):
+			return
+		var csg_meshes := csg.get_meshes()
+		if csg_meshes.size() >= 2 and csg_meshes[1] is Mesh:
+			var csg_xform := csg.global_transform * (csg_meshes[0] as Transform3D)
+			_collect_mesh_surfaces(csg_meshes[1] as Mesh, csg_xform, null, csg.material_override, Color.WHITE, new_surfaces, new_textures, out, seen_keys)
+
+
+## The RT bubble for this sync: xyz = centre, w = radius (0 = off). Centre: the
+## first node in `bubble_center_group`, else the active camera.
+func _bubble_sphere(root: Node) -> Vector4:
+	if rt_radius <= 0.0:
+		return Vector4.ZERO
+	var at := Vector3.ZERO
+	var found := false
+	var tree := root.get_tree()
+	if tree != null and bubble_center_group != &"":
+		var marker := tree.get_first_node_in_group(bubble_center_group)
+		if marker is Node3D:
+			at = (marker as Node3D).global_position
+			found = true
+	if not found:
+		var cam: Camera3D = null
+		if Engine.is_editor_hint() and Engine.has_singleton("EditorInterface"):
+			var vp: Variant = Engine.get_singleton("EditorInterface").call("get_editor_viewport_3d", 0)
+			if vp is SubViewport:
+				cam = (vp as SubViewport).get_camera_3d()
+		elif root.get_viewport() != null:
+			cam = root.get_viewport().get_camera_3d()
+		if cam == null:
+			return Vector4.ZERO  # nowhere to centre it: trace everything
+		at = cam.global_position
+	return Vector4(at.x, at.y, at.z, rt_radius)
+
+
+static func _aabb_in_bubble(box: AABB, bubble: Vector4) -> bool:
+	var c := Vector3(bubble.x, bubble.y, bubble.z)
+	var nearest := c.clamp(box.position, box.end)
+	return nearest.distance_squared_to(c) <= bubble.w * bubble.w
+
+
+static func _outside_bubble(at: Vector3, reach: float, bubble: Vector4) -> bool:
+	return at.distance_to(Vector3(bubble.x, bubble.y, bubble.z)) > bubble.w + reach
+
+
+## Indices of the MultiMesh instances whose origin (padded by the mesh's size) lies in
+## the bubble, read in bulk from the instance buffer; at most max_multimesh_instances.
+func _multimesh_in_bubble(mm: MultiMesh, count: int, base: Transform3D, bubble: Vector4) -> PackedInt32Array:
+	var out := PackedInt32Array()
+	var buf := RenderingServer.multimesh_get_buffer(mm.get_rid())
+	var stride := 12 + (4 if mm.use_colors else 0) + (4 if mm.use_custom_data else 0)
+	if buf.size() < count * stride:
+		return out
+	var pad := mm.mesh.get_aabb().size.length() * 0.5
+	var r := bubble.w + pad
+	# Bring the centre into the MultiMesh's space once instead of moving every instance.
+	var local_c := base.affine_inverse() * Vector3(bubble.x, bubble.y, bubble.z)
+	var scale_k := base.basis.get_scale()
+	var r_local := r / maxf(minf(scale_k.x, minf(scale_k.y, scale_k.z)), 1e-6)
+	var r2 := r_local * r_local
+	for i in count:
+		var o := i * stride
+		var dx := buf[o + 3] - local_c.x
+		var dy := buf[o + 7] - local_c.y
+		var dz := buf[o + 11] - local_c.z
+		if dx * dx + dy * dy + dz * dz <= r2:
+			out.append(i)
+			if out.size() >= max_multimesh_instances:
+				break
+	return out
+
+
 ## Hybrid mode: Godot's depth, normal-roughness and motion buffers for `view`, or the
 ## 1x1 stand-in for each one that isn't there (hybrid off, or not provided).
 func _hybrid_buffers(buffers: RenderSceneBuffersRD, view: int) -> Array[RID]:
 	var out: Array[RID] = [hybrid_dummy_tex, hybrid_dummy_tex, hybrid_dummy_tex]
+	if hybrid_mode or rt_radius > 0.0:
+		var depth := buffers.get_depth_layer(view)  # the bubble's raster fallback needs it too
+		if depth.is_valid():
+			out[0] = depth
 	if not hybrid_mode:
 		return out
-	var depth := buffers.get_depth_layer(view)
-	if depth.is_valid():
-		out[0] = depth
 	if buffers.has_texture("forward_clustered", "normal_roughness"):
 		var nr := buffers.get_texture_slice("forward_clustered", "normal_roughness", view, 0, 1, 1)
 		if nr.is_valid():
